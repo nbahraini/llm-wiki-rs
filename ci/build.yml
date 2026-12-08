@@ -1,0 +1,33 @@
+name: build-llm-wiki-rs
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: llm-wiki-rs-linux-x64
+          - os: windows-latest
+            artifact: llm-wiki-rs-windows-x64.exe
+          - os: macos-latest
+            artifact: llm-wiki-rs-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 libxkbcommon0 libegl1 libgl1 libfontconfig1 libdbus-1-3 libxcb-cursor0
+      - run: cargo build --release
+      - name: Stage
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "$RUNNER_OS" = "Windows" ]; then cp target/release/llm-wiki-rs.exe "dist/${{ matrix.artifact }}"; else cp target/release/llm-wiki-rs "dist/${{ matrix.artifact }}"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
