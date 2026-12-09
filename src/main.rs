@@ -8,12 +8,14 @@
 //!   --ask-test <dir> <question>     retrieval + one chat answer
 
 mod app;
+mod ftp;
 mod graph;
 mod ingest;
 mod llm;
 mod model;
 mod search;
 mod store;
+mod telegram;
 
 use std::path::PathBuf;
 use store::Project;

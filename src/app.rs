@@ -3,7 +3,8 @@
 use crate::graph::{self, Graph};
 use crate::model::WikiPage;
 use crate::store::{ChatMsg, Conversation, Project, Settings};
-use crate::{ingest, llm, search};
+use crate::telegram::{TgChat, TgClient, TgFile};
+use crate::{ftp, ingest, llm, search, telegram};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -19,7 +20,21 @@ enum View {
     Settings,
 }
 
+enum TgOp {
+    Connected(bool),
+    CodeSent,
+    SignedIn(bool),
+    PasswordDone,
+    Chats(Vec<TgChat>),
+    Files(Vec<TgFile>),
+    Downloaded(String),
+}
+
 enum JobMsg {
+    TgDone(Box<TgClient>, Result<TgOp, String>),
+    TgConnectFailed(String),
+    FtpListed(Result<Vec<ftp::FtpEntry>, String>),
+    FtpDownloaded(Result<String, String>),
     Progress(String),
     IngestDone(String, Result<String, String>),
     ChatDone(Result<String, String>),
@@ -54,6 +69,17 @@ pub struct WikiApp {
     active_conv: usize,
     chat_input: String,
     started: bool,
+    tg: Option<TgClient>,
+    tg_busy: bool,
+    tg_code: String,
+    tg_password: String,
+    tg_need_password: bool,
+    tg_chats: Vec<TgChat>,
+    tg_selected: Option<i64>,
+    tg_files: Vec<TgFile>,
+    tg_username: String,
+    ftp_entries: Vec<ftp::FtpEntry>,
+    ftp_busy: bool,
 }
 
 impl Default for WikiApp {
@@ -87,6 +113,17 @@ impl Default for WikiApp {
             active_conv: 0,
             chat_input: String::new(),
             started: false,
+            tg: None,
+            tg_busy: false,
+            tg_code: String::new(),
+            tg_password: String::new(),
+            tg_need_password: false,
+            tg_chats: Vec::new(),
+            tg_selected: None,
+            tg_files: Vec::new(),
+            tg_username: String::new(),
+            ftp_entries: Vec::new(),
+            ftp_busy: false,
         }
     }
 }
@@ -175,6 +212,76 @@ impl WikiApp {
         }
         for m in msgs {
             match m {
+                JobMsg::TgDone(client, res) => {
+                    self.tg = Some(*client);
+                    self.tg_busy = false;
+                    match res {
+                        Ok(TgOp::Connected(authorized)) => {
+                            self.activity.push(format!(
+                                "Telegram connected (authorized: {authorized})"
+                            ));
+                        }
+                        Ok(TgOp::CodeSent) => {
+                            self.activity.push("Telegram: login code sent".to_string());
+                        }
+                        Ok(TgOp::SignedIn(true)) => {
+                            self.activity.push("Telegram: signed in".to_string());
+                        }
+                        Ok(TgOp::SignedIn(false)) => {
+                            self.tg_need_password = true;
+                            self.activity
+                                .push("Telegram: enter your two-step password".to_string());
+                        }
+                        Ok(TgOp::PasswordDone) => {
+                            self.tg_need_password = false;
+                            self.activity.push("Telegram: signed in".to_string());
+                        }
+                        Ok(TgOp::Chats(chats)) => {
+                            for ch in chats {
+                                if !self.tg_chats.iter().any(|c| c.id == ch.id) {
+                                    self.tg_chats.push(ch);
+                                }
+                            }
+                        }
+                        Ok(TgOp::Files(files)) => {
+                            self.tg_files = files;
+                        }
+                        Ok(TgOp::Downloaded(rel)) => {
+                            self.activity.push(format!("Telegram: downloaded {rel}"));
+                            self.refresh_pages();
+                            self.start_ingest(vec![rel]);
+                        }
+                        Err(e) => {
+                            self.activity.push(format!("Telegram error: {e}"));
+                        }
+                    }
+                }
+                JobMsg::TgConnectFailed(e) => {
+                    self.tg_busy = false;
+                    self.activity.push(format!("Telegram connect failed: {e}"));
+                }
+                JobMsg::FtpListed(res) => {
+                    self.ftp_busy = false;
+                    match res {
+                        Ok(entries) => {
+                            self.activity
+                                .push(format!("FTP: {} entries listed", entries.len()));
+                            self.ftp_entries = entries;
+                        }
+                        Err(e) => self.activity.push(format!("FTP error: {e}")),
+                    }
+                }
+                JobMsg::FtpDownloaded(res) => {
+                    self.ftp_busy = false;
+                    match res {
+                        Ok(rel) => {
+                            self.activity.push(format!("FTP: downloaded {rel}"));
+                            self.refresh_pages();
+                            self.start_ingest(vec![rel]);
+                        }
+                        Err(e) => self.activity.push(format!("FTP error: {e}")),
+                    }
+                }
                 JobMsg::Progress(s) => {
                     self.status = s.clone();
                     self.activity.push(s);
@@ -239,6 +346,56 @@ impl WikiApp {
                 .unwrap_or(false)
         {
             self.busy = false;
+        }
+    }
+
+    fn tg_op<F>(&mut self, op: F)
+    where
+        F: FnOnce(&mut TgClient) -> Result<TgOp, String> + Send + 'static,
+    {
+        let Some(mut client) = self.tg.take() else {
+            return;
+        };
+        let tx = self.job_channel();
+        self.tg_busy = true;
+        std::thread::spawn(move || {
+            let res = op(&mut client);
+            let _ = tx.send(JobMsg::TgDone(Box::new(client), res));
+        });
+    }
+
+    fn tg_connect(&mut self) {
+        if self.tg_busy {
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        let session = project.root.join(".llmwiki").join("telegram.session");
+        let api_id = self.settings.tg_api_id;
+        let api_hash = self.settings.tg_api_hash.clone();
+        let tx = self.job_channel();
+        self.tg_busy = true;
+        std::thread::spawn(move || match TgClient::spawn(api_id, &api_hash, &session) {
+            Ok(client) => {
+                let authorized = client.authorized;
+                let _ = tx.send(JobMsg::TgDone(
+                    Box::new(client),
+                    Ok(TgOp::Connected(authorized)),
+                ));
+            }
+            Err(e) => {
+                let _ = tx.send(JobMsg::TgConnectFailed(e));
+            }
+        });
+    }
+
+    fn ftp_cfg(&self) -> ftp::FtpConfig {
+        ftp::FtpConfig {
+            host: self.settings.ftp_host.clone(),
+            port: self.settings.ftp_port,
+            user: self.settings.ftp_user.clone(),
+            password: self.settings.ftp_password.clone(),
+            path: self.settings.ftp_path.clone(),
+            ftps: false,
         }
     }
 
@@ -478,6 +635,18 @@ impl WikiApp {
     fn sources_view(&mut self, ctx: &egui::Context) {
         let mut add_files = false;
         let mut ingest: Vec<String> = Vec::new();
+        let mut tg_connect_click = false;
+        let mut tg_send_code = false;
+        let mut tg_sign_in = false;
+        let mut tg_password_click = false;
+        let mut tg_load_chats = false;
+        let mut tg_resolve_click = false;
+        let mut tg_select: Option<i64> = None;
+        let mut tg_load_files = false;
+        let mut tg_download: Option<(i64, i64, String)> = None;
+        let mut ftp_list_click = false;
+        let mut ftp_download: Option<String> = None;
+        let mut save_settings = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Sources");
@@ -537,8 +706,248 @@ impl WikiApp {
                 for line in self.activity.iter().rev().take(14) {
                     ui.label(egui::RichText::new(line).small());
                 }
+
+                // ---------------- Telegram ----------------
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("Telegram (your own account)").strong());
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(
+                        "Connect with your own Telegram account to import document files from channels and groups you are in, any public channel by @name, and your Saved Messages. You need an API ID and API Hash from my.telegram.org (free). The login code arrives in your Telegram app. Imported files land in raw/sources and are ingested like any source.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if self.tg.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.label("API ID:");
+                        let mut id_text = if self.settings.tg_api_id == 0 {
+                            String::new()
+                        } else {
+                            self.settings.tg_api_id.to_string()
+                        };
+                        if ui.text_edit_singleline(&mut id_text).changed() {
+                            self.settings.tg_api_id = id_text.trim().parse().unwrap_or(0);
+                        }
+                        ui.label("API Hash:");
+                        ui.text_edit_singleline(&mut self.settings.tg_api_hash);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Phone (with country code):");
+                        ui.text_edit_singleline(&mut self.settings.tg_phone);
+                        if ui
+                            .add_enabled(!self.tg_busy, egui::Button::new("Connect"))
+                            .clicked()
+                        {
+                            tg_connect_click = true;
+                            save_settings = true;
+                        }
+                    });
+                } else if self.tg.as_ref().map(|c| !c.authorized).unwrap_or(false) {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.tg_busy, egui::Button::new("Send login code"))
+                            .clicked()
+                        {
+                            tg_send_code = true;
+                        }
+                        ui.label("Code:");
+                        ui.text_edit_singleline(&mut self.tg_code);
+                        if ui
+                            .add_enabled(!self.tg_busy, egui::Button::new("Sign in"))
+                            .clicked()
+                        {
+                            tg_sign_in = true;
+                        }
+                    });
+                    if self.tg_need_password {
+                        ui.horizontal(|ui| {
+                            ui.label("Two-step password:");
+                            ui.add(egui::TextEdit::singleline(&mut self.tg_password).password(true));
+                            if ui.button("Submit password").clicked() {
+                                tg_password_click = true;
+                            }
+                        });
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.tg_busy, egui::Button::new("Load my chats"))
+                            .clicked()
+                        {
+                            tg_load_chats = true;
+                        }
+                        ui.label("Public channel:");
+                        ui.text_edit_singleline(&mut self.tg_username);
+                        if ui
+                            .add_enabled(!self.tg_busy, egui::Button::new("Resolve @name"))
+                            .clicked()
+                        {
+                            tg_resolve_click = true;
+                        }
+                    });
+                    for chat in &self.tg_chats {
+                        let selected = self.tg_selected == Some(chat.id);
+                        if ui
+                            .selectable_label(
+                                selected,
+                                format!("[{}] {}", chat.kind, chat.name),
+                            )
+                            .clicked()
+                        {
+                            tg_select = Some(chat.id);
+                        }
+                    }
+                    if let Some(chat_id) = self.tg_selected {
+                        if ui
+                            .add_enabled(!self.tg_busy, egui::Button::new("Load files from selected chat"))
+                            .clicked()
+                        {
+                            tg_load_files = true;
+                            let _ = chat_id;
+                        }
+                    }
+                    for f in &self.tg_files {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{} · {:.1} MB · {}",
+                                f.date,
+                                f.size as f64 / 1_000_000.0,
+                                f.name
+                            ));
+                            if ui
+                                .add_enabled(!self.tg_busy && !self.busy, egui::Button::new("Import + ingest"))
+                                .clicked()
+                            {
+                                if let Some(cid) = self.tg_selected {
+                                    tg_download = Some((cid, f.msg, f.name.clone()));
+                                }
+                            }
+                        });
+                        if !f.caption.is_empty() {
+                            ui.label(egui::RichText::new(&f.caption).small().weak());
+                        }
+                    }
+                }
+                if self.tg_busy {
+                    ui.label("Telegram working…");
+                }
+
+                // ---------------- FTP ----------------
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("Private FTP server (your own)").strong());
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Host:");
+                    ui.text_edit_singleline(&mut self.settings.ftp_host);
+                    ui.label("Port:");
+                    let mut p = self.settings.ftp_port as i64;
+                    if ui.add(egui::DragValue::new(&mut p).range(1..=65535)).changed() {
+                        self.settings.ftp_port = p as u16;
+                    }
+                    ui.label("Folder:");
+                    ui.text_edit_singleline(&mut self.settings.ftp_path);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("User:");
+                    ui.text_edit_singleline(&mut self.settings.ftp_user);
+                    ui.label("Password:");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.ftp_password).password(true));
+                    if ui
+                        .add_enabled(!self.ftp_busy, egui::Button::new("Connect & list"))
+                        .clicked()
+                    {
+                        ftp_list_click = true;
+                        save_settings = true;
+                    }
+                });
+                for e in &self.ftp_entries {
+                    ui.horizontal(|ui| {
+                        ui.label(if e.is_dir {
+                            format!("📁 {}", e.name)
+                        } else {
+                            format!("{} · {:.1} MB", e.name, e.size as f64 / 1_000_000.0)
+                        });
+                        if !e.is_dir
+                            && ui
+                                .add_enabled(!self.ftp_busy && !self.busy, egui::Button::new("Import + ingest"))
+                                .clicked()
+                        {
+                            ftp_download = Some(e.name.clone());
+                        }
+                    });
+                }
             });
         });
+        if save_settings {
+            if let Some(p) = &self.project {
+                p.save_settings(&self.settings);
+            }
+        }
+        if tg_connect_click {
+            self.tg_connect();
+        }
+        if tg_send_code {
+            let phone = self.settings.tg_phone.clone();
+            self.tg_op(move |c| c.request_code(&phone).map(|_| TgOp::CodeSent));
+        }
+        if tg_sign_in {
+            let code = self.tg_code.trim().to_string();
+            self.tg_op(move |c| c.sign_in(&code).map(TgOp::SignedIn));
+        }
+        if tg_password_click {
+            let password = self.tg_password.clone();
+            self.tg_op(move |c| c.password(&password).map(|_| TgOp::PasswordDone));
+        }
+        if tg_load_chats {
+            self.tg_op(|c| c.dialogs().map(TgOp::Chats));
+        }
+        if tg_resolve_click {
+            let username = self.tg_username.clone();
+            self.tg_op(move |c| {
+                c.resolve(&username).map(|chat| TgOp::Chats(vec![chat]))
+            });
+        }
+        if let Some(id) = tg_select {
+            self.tg_selected = Some(id);
+            self.tg_files.clear();
+        }
+        if tg_load_files {
+            if let Some(id) = self.tg_selected {
+                self.tg_op(move |c| c.files(id, 80).map(TgOp::Files));
+            }
+        }
+        if let Some((chat_id, msg, name)) = tg_download {
+            if let Some(p) = &self.project {
+                let dest = p.root.join("raw/sources").join(&name);
+                let rel = format!("raw/sources/{name}");
+                self.tg_op(move |c| {
+                    c.download(chat_id, msg, &dest)
+                        .map(|_| TgOp::Downloaded(rel))
+                });
+            }
+        }
+        if ftp_list_click {
+            let cfg = self.ftp_cfg();
+            let tx = self.job_channel();
+            self.ftp_busy = true;
+            std::thread::spawn(move || {
+                let _ = tx.send(JobMsg::FtpListed(ftp::list(&cfg)));
+            });
+        }
+        if let Some(name) = ftp_download {
+            if let Some(p) = &self.project {
+                let cfg = self.ftp_cfg();
+                let dest = p.root.join("raw/sources").join(&name);
+                let rel = format!("raw/sources/{name}");
+                let tx = self.job_channel();
+                self.ftp_busy = true;
+                std::thread::spawn(move || {
+                    let res = ftp::download(&cfg, &name, &dest).map(|_| rel);
+                    let _ = tx.send(JobMsg::FtpDownloaded(res));
+                });
+            }
+        }
         if add_files {
             if let Some(files) = rfd::FileDialog::new()
                 .add_filter("Documents", &["txt", "md", "pdf", "csv", "json", "org"])

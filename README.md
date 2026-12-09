@@ -37,6 +37,30 @@ that runs comfortably on CPU inside **8 GB RAM** (~2.6 GB download,
   llama.cpp for you; thinking mode is disabled automatically so small models
   answer directly instead of burning tokens on hidden reasoning.
 
+## New in 1.1 — Telegram & FTP import
+
+**Telegram (your own account).** The Sources tab can connect to Telegram
+with your own account and import document files (PDF, txt, md, epub…) into
+`raw/sources`, where they are ingested like any other source. It covers:
+
+- every channel and group your account is in (books channels included),
+- any **public channel by @name** — resolve it even if you haven't joined,
+- your **private channels** (they appear in your chat list once you're a member),
+- your **Saved Messages**.
+
+How it works: a small helper binary, `llm-wiki-tg` (MTProto via the Rust
+`grammers` library), ships next to the app and holds the session; the GUI
+drives it over a local pipe. You need a free **API ID + API Hash** from
+<https://my.telegram.org> and your phone number; the login code arrives in
+your Telegram app, and two-step verification is supported. The session file
+lives in your project's `.llmwiki/telegram.session` — keep it private, it is
+equivalent to being logged in. Keep the helper in the same folder as the app.
+
+**Private FTP.** Also in the Sources tab: connect to your own FTP server
+(host, port, folder, username, password), list its files, and import +
+ingest any of them. Plain FTP in this build (use it on your LAN/VPN);
+credentials are stored in the project's local settings file.
+
 ## Quick start
 
 1. Run the app. A project is created at `~/llm-wiki` (changeable in Settings).

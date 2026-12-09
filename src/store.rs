@@ -22,6 +22,28 @@ pub struct Settings {
     pub server_bin: String,
     pub ctx_size: u32,
     pub port: u16,
+    // Telegram (personal account, via the llm-wiki-tg helper).
+    #[serde(default)]
+    pub tg_api_id: i32,
+    #[serde(default)]
+    pub tg_api_hash: String,
+    #[serde(default)]
+    pub tg_phone: String,
+    // Private FTP server (the user's own).
+    #[serde(default)]
+    pub ftp_host: String,
+    #[serde(default = "default_ftp_port")]
+    pub ftp_port: u16,
+    #[serde(default)]
+    pub ftp_user: String,
+    #[serde(default)]
+    pub ftp_password: String,
+    #[serde(default)]
+    pub ftp_path: String,
+}
+
+fn default_ftp_port() -> u16 {
+    21
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -32,6 +54,14 @@ impl Default for Settings {
             server_bin: String::new(),
             ctx_size: 8192,
             port: 18080,
+            tg_api_id: 0,
+            tg_api_hash: String::new(),
+            tg_phone: String::new(),
+            ftp_host: String::new(),
+            ftp_port: 21,
+            ftp_user: String::new(),
+            ftp_password: String::new(),
+            ftp_path: String::new(),
         }
     }
 }
