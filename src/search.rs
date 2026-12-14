@@ -79,18 +79,48 @@ pub struct SourceHit {
     pub rel_path: String,
     pub score: f64,
     pub snippet: String,
+    /// Longer passage around the first match, used as Chat context.
+    pub excerpt: String,
+    /// True when the match is only in the file name (not indexed yet).
+    pub name_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SourceSearchStats {
+    /// Indexed documents whose text was searched.
     pub scanned: usize,
+    pub not_indexed: usize,
     pub skipped_large: usize,
     pub errors: Vec<String>,
 }
 
-/// Search the raw source documents themselves. This is important before
-/// ingest has created wiki pages: Search should still find the user's books
-/// and documents instead of appearing broken on an empty wiki.
+fn passage(text: &str, pos: usize, before: usize, after: usize) -> String {
+    // pos may come from a lowercased copy whose byte offsets differ slightly.
+    let mut pos = pos.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let start = text[..pos]
+        .char_indices()
+        .rev()
+        .nth(before)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let end = text[pos..]
+        .char_indices()
+        .nth(after)
+        .map(|(i, _)| pos + i)
+        .unwrap_or(text.len());
+    text[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Search the raw source documents through the persistent text index.
+/// Extraction happens once in the background (see textindex); searching
+/// never re-extracts thousands of PDFs, so it stays fast on a big library.
+/// Documents not indexed yet still match by file name.
 pub fn search_sources(
     project: &crate::store::Project,
     query: &str,
@@ -101,39 +131,44 @@ pub fn search_sources(
     if terms.is_empty() {
         return (Vec::new(), stats);
     }
+    let (texts, not_indexed, skipped_large) = crate::textindex::load_indexed_texts(project);
+    stats.not_indexed = not_indexed;
+    stats.skipped_large = skipped_large;
+    // IDF weights: a term appearing in every path (the library folder name)
+    // must not outrank the rare term the user actually asked about, and a
+    // word repeated 40 times in one document is not 40x more relevant.
+    let lowered: Vec<String> = texts.iter().map(|(_, t)| t.to_lowercase()).collect();
+    let n_docs = texts.len().max(1) as f64;
+    let idf: Vec<f64> = terms
+        .iter()
+        .map(|term| {
+            let df = lowered.iter().filter(|t| t.contains(term.as_str())).count()
+                + texts
+                    .iter()
+                    .filter(|(rel, _)| rel.to_lowercase().contains(term.as_str()))
+                    .count();
+            (1.0 + n_docs / (df.max(1) as f64)).ln()
+        })
+        .collect();
     let mut hits = Vec::new();
-    for rel in project.list_sources() {
-        if !crate::folder_import::is_supported_rel(&rel) {
-            continue;
-        }
-        let abs = project.root.join(&rel);
-        let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
-        if size > 50 * 1024 * 1024 {
-            stats.skipped_large += 1;
-            continue;
-        }
+    let mut indexed_rels: std::collections::HashSet<&str> = Default::default();
+    for (idx, (rel, text)) in texts.iter().enumerate() {
+        indexed_rels.insert(rel.as_str());
         stats.scanned += 1;
-        let text = match crate::store::extract_text(&abs) {
-            Ok(t) => t,
-            Err(e) => {
-                if stats.errors.len() < 10 {
-                    stats.errors.push(format!("{rel}: {e}"));
-                }
-                continue;
-            }
-        };
-        let lower = text.to_lowercase();
+        let lower = &lowered[idx];
         let rel_lower = rel.to_lowercase();
         let mut score = 0.0;
         let mut first_pos: Option<usize> = None;
-        for term in &terms {
+        let mut best_idf = -1.0f64;
+        for (ti, term) in terms.iter().enumerate() {
             if rel_lower.contains(term.as_str()) {
-                score += 8.0;
+                score += 8.0 * idf[ti];
             }
             let count = lower.matches(term.as_str()).count();
             if count > 0 {
-                score += count.min(25) as f64;
-                if first_pos.is_none() {
+                score += (count as f64).sqrt().min(5.0) * 3.0 * idf[ti];
+                if idf[ti] > best_idf {
+                    best_idf = idf[ti];
                     first_pos = lower.find(term.as_str());
                 }
             }
@@ -141,30 +176,41 @@ pub fn search_sources(
         if score <= 0.0 {
             continue;
         }
-        let snippet = if let Some(pos) = first_pos {
-            let start = lower[..pos]
-                .char_indices()
-                .rev()
-                .nth(90)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let end = lower[pos..]
-                .char_indices()
-                .nth(220)
-                .map(|(i, _)| pos + i)
-                .unwrap_or(lower.len());
-            lower[start..end]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            String::new()
+        let (snippet, excerpt) = match first_pos {
+            Some(pos) => (passage(lower, pos, 90, 220), passage(text, pos, 500, 1100)),
+            None => (String::new(), String::new()),
         };
         hits.push(SourceHit {
-            rel_path: rel,
+            rel_path: rel.clone(),
             score,
             snippet,
+            excerpt,
+            name_only: false,
         });
+    }
+    // File-name matches for documents the index has not reached yet.
+    if stats.not_indexed > 0 {
+        for rel in project.list_sources() {
+            if indexed_rels.contains(rel.as_str())
+                || !crate::folder_import::is_supported_rel(&rel)
+            {
+                continue;
+            }
+            let rel_lower = rel.to_lowercase();
+            let matched = terms
+                .iter()
+                .filter(|t| rel_lower.contains(t.as_str()))
+                .count();
+            if matched > 0 {
+                hits.push(SourceHit {
+                    rel_path: rel,
+                    score: 4.0 * matched as f64,
+                    snippet: String::new(),
+                    excerpt: String::new(),
+                    name_only: true,
+                });
+            }
+        }
     }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     hits.truncate(limit);

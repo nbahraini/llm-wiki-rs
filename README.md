@@ -32,10 +32,48 @@ that runs comfortably on CPU inside **8 GB RAM** (~2.6 GB download,
 - **Chat** — multi-conversation, persistent, answers grounded in retrieved
   wiki pages with `[[Title]]` citations.
 - **Lint** — orphan pages, broken wikilinks, pages without sources.
-- **Document support** — txt, md, pdf, epub, docx, csv, json, log, org.
-- **Managed llama-server** — the app can download the model and start/stop
-  llama.cpp for you; thinking mode is disabled automatically so small models
-  answer directly instead of burning tokens on hidden reasoning.
+- **Document support** — txt, md, pdf, epub, docx, pptx, xlsx, svg, csv, json, log, org.
+- **Managed llama-server** — the app downloads both the model and the
+  llama.cpp `llama-server` CPU build for your platform and start/stops it for
+  you; thinking mode is disabled automatically so small models answer
+  directly instead of burning tokens on hidden reasoning.
+
+## New in 1.3 — works at real-library scale (thousands of documents)
+
+A connected directory can hold thousands of PDFs. Three things used to break
+at that scale; all are fixed:
+
+- **llama-server downloads itself.** The model file alone cannot run — it
+  needs llama.cpp's `llama-server`. The app now downloads the right CPU build
+  for Windows/macOS/Linux from llama.cpp releases into
+  `~/llm-wiki-models/llama.cpp/` automatically on first Chat/Ingest (or via
+  Settings → **Download llama-server**). No manual binary hunting.
+- **Persistent text index.** Document text is extracted once, in the
+  background with progress, into `.llmwiki/text-index/`. Search reads the
+  cache (fractions of a second over thousands of documents) instead of
+  re-extracting every PDF per query in the UI thread.
+- **Chat answers from the documents themselves.** Retrieval covers wiki pages
+  *and* indexed document passages, so Chat works immediately after connecting
+  a directory — ingest is no longer a prerequisite. Before any ingest, the
+  Graph shows a **library topic graph** built from your folder/file names.
+- **Safer ingest at scale:** source filter, **Ingest next 10 / 50** batch
+  buttons, and ingest-all requires a confirming second click (each document
+  takes minutes on CPU — ingest what you care about, find it via Search).
+- **pptx, xlsx and svg** are now supported (rescan the connected directory
+  to add files skipped by older versions).
+- **Always-visible activity / LLM status bar.** The bottom of the window
+  always shows what the app is doing right now, so CPU use is never a
+  mystery: **Idle** (nothing running — CPU should be near idle), or one row
+  per active job — building the text index, learning/ingesting into the
+  wiki, chat generating, importing a folder, searching, downloading the
+  model or llama-server, Telegram/FTP — each with progress, elapsed time and
+  the current file/document. The LLM line distinguishes not started, model
+  or llama-server missing, downloading, starting/loading the model, running,
+  and generating on CPU. A library row shows document/index/wiki-page
+  counts, and a last-action row shows what finished most recently and when.
+  Note the vocabulary: **indexing** extracts searchable text (it is not
+  training), **Learn/ingest** is the LLM writing wiki pages, and the model
+  itself is never trained — its weights do not change.
 
 ## New in 1.2 — connected directory, troubleshooting log, clearer Search/Graph/Chat
 
@@ -107,16 +145,15 @@ credentials are stored in the project's local settings file.
 ## Quick start
 
 1. Run the app. A project is created at `~/llm-wiki` (changeable in Settings).
-2. Settings → **Download Qwen3.5-4B** (one time, ~2.6 GB), and put a
-   `llama-server` binary next to the app (free from
-   [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) —
-   CPU builds exist for Windows, macOS and Linux), or point the endpoint at
-   Ollama/LM Studio.
-3. Settings → **Start LLM server** (Ingest/Chat also auto-start the managed
-   local server when it is configured but not answering).
-4. Sources → **Choose folder…** for a whole directory tree, or
-   **Add source files…** for individual files → **Ingest**. Read the result in
-   Wiki, explore the Graph, ask questions in Chat.
+2. Settings → **Download Qwen3.5-4B** (one time, ~2.6 GB). The
+   `llama-server` binary downloads automatically on first use (Settings →
+   **Download llama-server** to fetch it explicitly), or point the endpoint
+   at Ollama/LM Studio instead.
+3. Sources → **Choose folder…** for a whole directory tree, or
+   **Add source files…** for individual files. Documents are indexed in the
+   background; Search, Chat and the library graph work right away.
+4. Optionally **Ingest** the documents you care about (batch buttons in
+   Sources) to build wiki pages, then read the Wiki and explore the Graph.
 5. If anything looks wrong, open **Log → Run diagnostics** and check the
    timestamped events or `<project>/.llmwiki/app.log`.
 

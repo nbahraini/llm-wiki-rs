@@ -21,6 +21,7 @@ mod model;
 mod search;
 mod store;
 mod telegram;
+mod textindex;
 
 use std::path::PathBuf;
 use store::Project;
@@ -42,18 +43,12 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                let mut progress = |s: &str| println!("[ingest] {s}");
-                match ingest::ingest_source(&project, &cfg, &args[3], &mut progress) {
-                    Ok(out) => {
-                        drop(_server_guard);
-                        println!("INGEST OK: {} (skipped={})", out.message, out.skipped);
-                        for p in &out.pages {
-                            println!("  page: {p}");
-                        }
+                match ingest::ingest_source(&project, &cfg, &args[3], &mut |m| println!("{m}")) {
+                    Ok(outcome) => {
+                        println!("INGEST OK: {} ({} pages)", outcome.message, outcome.pages.len());
                         std::process::exit(0);
                     }
                     Err(e) => {
-                        drop(_server_guard);
                         println!("INGEST FAILED: {e}");
                         std::process::exit(1);
                     }
@@ -64,6 +59,34 @@ fn main() {
                 applog::init(dir.join(".llmwiki").join("app.log"));
                 let project = Project::open(&dir);
                 let cfg = project.load_settings();
+                let index_stats = textindex::build(&project, &mut |_, _, _| {});
+                println!("{}", index_stats.summary());
+                let pages = project.list_pages();
+                let g = graph::build_graph(&pages);
+                let hits = search::search(&pages, Some(&g), &args[3], 5);
+                let (source_hits, sstats) =
+                    search::search_sources(&project, &args[3], 8);
+                println!(
+                    "retrieved: {} wiki page(s), {} document(s) from {} indexed",
+                    hits.len(),
+                    source_hits.len(),
+                    sstats.scanned
+                );
+                let mut context = String::new();
+                for (i, sc) in &hits {
+                    println!("  wiki [{:.1}] {}", sc, pages[*i].title);
+                    context.push_str(&format!(
+                        "\n--- Wiki page [[{}]] ---\n{}\n",
+                        pages[*i].title, pages[*i].body
+                    ));
+                }
+                for hit in source_hits.iter().filter(|h| !h.excerpt.is_empty()).take(6) {
+                    println!("  doc [{:.1}] {}", hit.score, hit.rel_path);
+                    context.push_str(&format!(
+                        "\n--- Document {} ---\n{}\n",
+                        hit.rel_path, hit.excerpt
+                    ));
+                }
                 let _server_guard = match llm::ensure_local_server(&cfg) {
                     Ok(h) => h,
                     Err(e) => {
@@ -71,22 +94,10 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                let pages = project.list_pages();
-                let g = graph::build_graph(&pages);
-                let hits = search::search(&pages, Some(&g), &args[3], 5);
-                println!("retrieved:");
-                let mut context = String::new();
-                for (i, sc) in &hits {
-                    println!("  [{:.1}] {}", sc, pages[*i].title);
-                    context.push_str(&format!(
-                        "\n--- {} ---\n{}\n",
-                        pages[*i].title, pages[*i].body
-                    ));
-                }
                 match llm::chat(
                     &cfg,
-                    "You answer questions using only the provided wiki pages. Cite pages as [[Title]].",
-                    &format!("Wiki pages:{context}\n\nQuestion: {}", args[3]),
+                    "You answer questions using only the provided wiki pages and document passages. Cite wiki pages as [[Title]] and documents by file path.",
+                    &format!("Material:{context}\n\nQuestion: {}", args[3]),
                     1200,
                 ) {
                     Ok(a) => {
@@ -133,6 +144,8 @@ fn main() {
                 let dir = PathBuf::from(&args[2]);
                 applog::init(dir.join(".llmwiki").join("app.log"));
                 let project = Project::open(&dir);
+                let index_stats = textindex::build(&project, &mut |_, _, _| {});
+                println!("{}", index_stats.summary());
                 let pages = project.list_pages();
                 let g = graph::build_graph(&pages);
                 let hits = search::search(&pages, Some(&g), &args[3], 30);
@@ -154,6 +167,22 @@ fn main() {
                     println!("  scan error: {e}");
                 }
                 std::process::exit(0);
+            }
+            "--download-server" => {
+                match llm::download_server(&mut |done, total| {
+                    if total > 0 {
+                        eprint!("\rdownloading llama-server: {}%", done * 100 / total);
+                    }
+                }) {
+                    Ok(bin) => {
+                        println!("\nllama-server ready: {}", bin.display());
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        println!("\nDOWNLOAD FAILED: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
             "--diagnostics" => {
                 let dir = PathBuf::from(&args[2]);
@@ -182,6 +211,7 @@ fn main() {
                         .unwrap_or_else(|| "(not found)".to_string())
                 );
                 println!("connected directory: {}", cfg.import_dir);
+                println!("{}", textindex::status(&project).summary());
                 std::process::exit(0);
             }
             _ => {}

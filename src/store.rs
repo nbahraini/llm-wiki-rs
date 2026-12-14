@@ -317,8 +317,19 @@ pub fn extract_text(path: &Path) -> Result<String, String> {
         }
         "epub" => extract_epub_text(path),
         "docx" => extract_docx_text(path),
+        "pptx" => extract_pptx_text(path),
+        "xlsx" => extract_xlsx_text(path),
+        "svg" => {
+            let xml = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+            let text = xml_to_text(&xml);
+            if text.trim().is_empty() {
+                Err("SVG contained no readable text".to_string())
+            } else {
+                Ok(text)
+            }
+        }
         _ => Err(format!(
-            "unsupported format .{ext} (supported: txt, md, pdf, csv, json, org, epub, docx)"
+            "unsupported format .{ext} (supported: txt, md, pdf, csv, json, org, epub, docx, pptx, xlsx, svg)"
         )),
     }
 }
@@ -400,6 +411,76 @@ fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::io::Cursor<Vec<u8>>>, St
     let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
     zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("cannot open zip-based document: {e}"))
+}
+
+fn extract_pptx_text(path: &Path) -> Result<String, String> {
+    let mut archive = open_zip(path)?;
+    let mut names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            lower.starts_with("ppt/slides/slide") && lower.ends_with(".xml")
+        })
+        .collect();
+    // Numeric slide order (slide2 before slide10).
+    names.sort_by_key(|name| {
+        name.chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(0)
+    });
+    let mut out = String::new();
+    for name in names {
+        if let Some(xml) = read_zip_entry(&mut archive, &name) {
+            let text = xml_to_text(&xml);
+            if !text.trim().is_empty() {
+                out.push_str(&text);
+                out.push_str("\n\n");
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        Err("PPTX contained no readable slide text".to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+fn extract_xlsx_text(path: &Path) -> Result<String, String> {
+    let mut archive = open_zip(path)?;
+    let mut out = String::new();
+    // Shared strings hold most cell text; sheet XML holds inline strings/numbers.
+    if let Some(xml) = read_zip_entry(&mut archive, "xl/sharedStrings.xml") {
+        out.push_str(&xml_to_text(&xml));
+        out.push('\n');
+    }
+    let mut names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml")
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        if let Some(xml) = read_zip_entry(&mut archive, &name) {
+            // Inline strings only; shared-string indexes would add noise numbers.
+            let mut rest = xml.as_str();
+            while let Some(start) = rest.find("<is>") {
+                let Some(end_rel) = rest[start..].find("</is>") else { break };
+                let chunk = &rest[start..start + end_rel + 5];
+                out.push_str(&xml_to_text(chunk));
+                out.push('\n');
+                rest = &rest[start + end_rel + 5..];
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        Err("XLSX contained no readable cell text".to_string())
+    } else {
+        Ok(out)
+    }
 }
 
 fn extract_docx_text(path: &Path) -> Result<String, String> {

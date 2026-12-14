@@ -15,9 +15,35 @@ pub const MODEL_FALLBACK_URL: &str =
     "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 pub const LLAMA_RELEASES: &str = "https://github.com/ggml-org/llama.cpp/releases";
 
+pub fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        out.push_str(&format!(" — {s}"));
+        src = s.source();
+    }
+    out
+}
+
 fn client(timeout_secs: u64) -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    // Honour the standard proxy environment (corporate networks); the local
+    // llama-server endpoint must never go through a proxy.
+    let proxy_url = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
+        .ok()
+        .filter(|u| !u.trim().is_empty());
+    if let Some(url) = proxy_url {
+        if let Ok(proxy) = reqwest::Proxy::all(&url) {
+            let no_proxy = reqwest::NoProxy::from_env()
+                .or_else(|| reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+            builder = builder.proxy(proxy.no_proxy(no_proxy));
+        }
+    }
+    builder
         .build()
         .unwrap_or_else(|_| reqwest::blocking::Client::new())
 }
@@ -134,6 +160,17 @@ pub fn health(cfg: &Settings) -> bool {
 /// alive for the job; dropping it stops the server. If a server is already
 /// answering, returns None and leaves that server alone.
 pub fn ensure_local_server(cfg: &Settings) -> Result<Option<ServerHandle>, String> {
+    ensure_local_server_with_progress(cfg, &mut |_, _| {})
+}
+
+/// Same as `ensure_local_server`, with human-readable phase updates for the
+/// status bar: checking endpoint → downloading llama-server → loading model.
+/// The callback receives (phase, optional downloaded/total bytes).
+pub fn ensure_local_server_with_progress(
+    cfg: &Settings,
+    progress: &mut dyn FnMut(&str, Option<(u64, u64)>),
+) -> Result<Option<ServerHandle>, String> {
+    progress("checking LLM endpoint…", None);
     if health(cfg) {
         applog::info("llm", &format!("endpoint {} is reachable", cfg.base_url));
         return Ok(None);
@@ -157,6 +194,36 @@ pub fn ensure_local_server(cfg: &Settings) -> Result<Option<ServerHandle>, Strin
             cfg.base_url, cfg.port
         ),
     );
+    let mut cfg_owned;
+    let cfg = if find_server_bin(cfg).is_none() {
+        applog::warn(
+            "llm",
+            "llama-server binary not found; downloading the llama.cpp CPU build",
+        );
+        progress("downloading llama-server…", None);
+        match download_server(&mut |done, total| {
+            progress("downloading llama-server…", Some((done, total)));
+            if total > 0 && done == total {
+                applog::info("llm", "llama.cpp download complete; extracting");
+            }
+        }) {
+            Ok(bin) => {
+                cfg_owned = cfg.clone();
+                cfg_owned.server_bin = bin.to_string_lossy().to_string();
+                &cfg_owned
+            }
+            Err(e) => {
+                let msg = format!(
+                    "llama-server is not installed and its automatic download failed: {e}.                      Use Settings → Download llama-server, or download llama.cpp from {LLAMA_RELEASES}                      and put llama-server next to this app."
+                );
+                applog::error("llm", &msg);
+                return Err(msg);
+            }
+        }
+    } else {
+        cfg
+    };
+    progress("starting llama-server and loading model into RAM…", None);
     match ServerHandle::launch(cfg) {
         Ok(handle) => {
             applog::info("llm", "llama-server auto-started and healthy");
@@ -186,6 +253,9 @@ pub fn find_server_bin(cfg: &Settings) -> Option<PathBuf> {
                 return Some(p2);
             }
         }
+    }
+    if let Some(p) = downloaded_server_bin() {
+        return Some(p);
     }
     let out = Command::new(if cfg!(windows) { "where" } else { "which" })
         .arg(name)
@@ -272,6 +342,169 @@ impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Where the app keeps its own downloaded llama.cpp build.
+pub fn server_install_dir() -> PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    Path::new(&home).join("llm-wiki-models").join("llama.cpp")
+}
+
+fn find_named(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() && p.file_name().map(|n| n == name).unwrap_or(false) {
+            return Some(p);
+        }
+        if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+    subdirs.into_iter().find_map(|d| find_named(&d, name, depth - 1))
+}
+
+/// The llama-server this app downloaded earlier, if present.
+pub fn downloaded_server_bin() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    find_named(&server_install_dir(), name, 3)
+}
+
+fn server_asset_suffix() -> Result<&'static str, String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("bin-win-cpu-x64.zip"),
+        ("windows", "aarch64") => Ok("bin-win-cpu-arm64.zip"),
+        ("linux", "x86_64") => Ok("bin-ubuntu-x64.tar.gz"),
+        ("linux", "aarch64") => Ok("bin-ubuntu-arm64.tar.gz"),
+        ("macos", "aarch64") => Ok("bin-macos-arm64.tar.gz"),
+        ("macos", "x86_64") => Ok("bin-macos-x64.tar.gz"),
+        (os, arch) => Err(format!(
+            "no prebuilt llama.cpp CPU package is known for {os}/{arch}; download llama.cpp from {LLAMA_RELEASES} manually"
+        )),
+    }
+}
+
+/// Download the latest llama.cpp CPU release for this platform and extract
+/// it under ~/llm-wiki-models/llama.cpp/. Returns the llama-server path.
+/// This is the missing piece when the model is downloaded but no
+/// llama-server binary exists yet: Chat/Ingest cannot run without it.
+pub fn download_server(progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
+    if let Some(bin) = downloaded_server_bin() {
+        applog::info("llm", &format!("llama-server already downloaded: {}", bin.display()));
+        return Ok(bin);
+    }
+    let suffix = server_asset_suffix()?;
+    applog::info(
+        "llm",
+        &format!("looking up latest llama.cpp release asset *{suffix}"),
+    );
+    // NOTE: /releases/latest is not the newest build (it can point at a
+    // versioned release with no binaries), so scan recent releases and take
+    // the first one that actually carries the CPU asset for this platform.
+    let api = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20";
+    let resp = client(60)
+        .get(api)
+        .header("User-Agent", "llm-wiki-rs")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|e| format!("cannot reach GitHub releases: {}", error_chain(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub releases lookup returned {}", resp.status()));
+    }
+    let releases: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("bad GitHub releases response: {e}"))?;
+    let mut found: Option<(String, serde_json::Value)> = None;
+    if let Some(list) = releases.as_array() {
+        for release in list {
+            if release["draft"].as_bool() == Some(true) {
+                continue;
+            }
+            if let Some(asset) = release["assets"].as_array().and_then(|assets| {
+                assets.iter().find(|a| {
+                    a["name"]
+                        .as_str()
+                        .map(|n| n.starts_with("llama-") && n.ends_with(suffix))
+                        .unwrap_or(false)
+                })
+            }) {
+                found = Some((
+                    release["tag_name"].as_str().unwrap_or("?").to_string(),
+                    asset.clone(),
+                ));
+                break;
+            }
+        }
+    }
+    let (tag, asset) = found.ok_or_else(|| {
+        format!("no recent llama.cpp release carries a *{suffix} asset")
+    })?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .ok_or("llama.cpp asset has no download URL")?
+        .to_string();
+    let asset_name = asset["name"].as_str().unwrap_or("llama.cpp").to_string();
+    applog::info("llm", &format!("downloading {asset_name} from llama.cpp {tag}"));
+    let dir = server_install_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let archive_path = dir.join(&asset_name);
+    download(&url, &archive_path, progress)?;
+    let size = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+    if size < 1_000_000 {
+        return Err(format!(
+            "downloaded {asset_name} is only {size} bytes — the download looks truncated; try again"
+        ));
+    }
+    applog::info("llm", &format!("extracting {asset_name} ({size} bytes)"));
+    if asset_name.ends_with(".zip") {
+        let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
+        let mut zip = zip::ZipArchive::new(file)
+            .map_err(|e| format!("cannot open downloaded {asset_name}: {e}"))?;
+        for i in 0..zip.len() {
+            let mut entry = zip
+                .by_index(i)
+                .map_err(|e| format!("cannot read {asset_name}: {e}"))?;
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let dest = dir.join(rel);
+            if entry.is_dir() {
+                let _ = std::fs::create_dir_all(&dest);
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        }
+    } else {
+        let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut tar = tar::Archive::new(gz);
+        tar.unpack(&dir)
+            .map_err(|e| format!("cannot extract {asset_name}: {e}"))?;
+    }
+    let bin = downloaded_server_bin().ok_or_else(|| {
+        format!("extracted {asset_name} but found no llama-server inside it")
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&bin) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = std::fs::set_permissions(&bin, perms);
+        }
+    }
+    applog::info("llm", &format!("llama-server ready: {}", bin.display()));
+    Ok(bin)
 }
 
 /// Download a file with progress callbacks (bytes_done, bytes_total).

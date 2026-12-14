@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "txt", "md", "markdown", "pdf", "csv", "json", "log", "org", "epub", "docx",
+    "txt", "md", "markdown", "pdf", "csv", "json", "log", "org", "epub", "docx", "pptx",
+    "xlsx", "svg",
 ];
 const MAX_FILE_BYTES: u64 = 250 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[
@@ -116,6 +117,16 @@ pub fn import_directory(
     project: &Project,
     source_dir: &Path,
 ) -> Result<FolderImportReport, String> {
+    import_directory_with_progress(project, source_dir, &mut |_, _, _| {})
+}
+
+/// Recursive import with progress for the status bar. The callback receives
+/// (files scanned so far, files copied/updated so far, current file path).
+pub fn import_directory_with_progress(
+    project: &Project,
+    source_dir: &Path,
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Result<FolderImportReport, String> {
     let source = source_dir
         .canonicalize()
         .map_err(|e| format!("cannot open directory {}: {e}", source_dir.display()))?;
@@ -217,6 +228,11 @@ pub fn import_directory(
                 continue;
             }
             report.scanned_files += 1;
+            progress(
+                report.scanned_files,
+                report.added.len() + report.updated.len(),
+                &path.to_string_lossy(),
+            );
 
             if name.starts_with('.')
                 || matches!(name.as_str(), "Thumbs.db" | "desktop.ini" | ".DS_Store")
@@ -311,7 +327,6 @@ pub fn import_directory(
             &format!("unsupported files skipped by extension: {detail}"),
         );
     }
-    applog::info("folder-import", &report.summary());
     Ok(report)
 }
 

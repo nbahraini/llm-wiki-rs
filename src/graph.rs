@@ -313,7 +313,7 @@ fn layout(nodes: &mut [GNode], edges: &[GEdge]) {
             let dx = nodes[e.a].x - nodes[e.b].x;
             let dy = nodes[e.a].y - nodes[e.b].y;
             let dist = (dx * dx + dy * dy).sqrt().max(0.01);
-            let force = dist * dist / k * (0.5 + e.weight as f32 * 0.05);
+            let force = dist * dist / k * (0.5 + (e.weight as f32).min(10.0) * 0.05);
             let (fx, fy) = (dx / dist * force, dy / dist * force);
             disp[e.a].0 -= fx;
             disp[e.a].1 -= fy;
@@ -329,6 +329,106 @@ fn layout(nodes: &mut [GNode], edges: &[GEdge]) {
         }
         temp *= 0.97;
     }
+}
+
+/// Topic graph of the raw library itself, from folder/file names. Shown
+/// before ingest has created wiki pages, so a connected directory of
+/// thousands of documents still shows its structure immediately instead of
+/// a single overview node. Nodes are recurring name tokens (VMware, SAN,
+/// Unity, PowerStore…); edges join tokens that co-occur in the same paths.
+pub fn library_graph(sources: &[String]) -> Graph {
+    const STOP: &[&str] = &[
+        "raw", "sources", "the", "and", "for", "with", "guide", "manual", "doc", "docs",
+        "pdf", "docx", "pptx", "xlsx", "info", "ilide", "pr", "en", "us", "new", "final",
+        "v01", "v02", "oc", "int", "lcl",
+    ];
+    fn tokens_of(rel: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for part in rel.split('/') {
+            let stem = part.rsplit('.').next_back().unwrap_or(part);
+            let base = if stem.len() <= 5 && part.contains('.') {
+                part.rsplit_once('.').map(|(b, _)| b).unwrap_or(part)
+            } else {
+                part
+            };
+            for tok in base.split(|c: char| !c.is_alphanumeric()) {
+                let t = tok.to_lowercase();
+                if t.len() >= 3
+                    && !t.chars().all(|c| c.is_ascii_digit())
+                    && !STOP.contains(&t.as_str())
+                    && !out.contains(&t)
+                {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+    let per_doc: Vec<Vec<String>> = sources.iter().map(|s| tokens_of(s)).collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for toks in &per_doc {
+        for t in toks {
+            *counts.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut topics: Vec<(String, usize)> = counts
+        .into_iter()
+        .filter(|(_, c)| *c >= 3)
+        .collect();
+    topics.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    topics.truncate(56);
+    let index: HashMap<String, usize> = topics
+        .iter()
+        .enumerate()
+        .map(|(i, (t, _))| (t.clone(), i))
+        .collect();
+    let n = topics.len();
+    let mut w: HashMap<(usize, usize), f64> = HashMap::new();
+    for toks in &per_doc {
+        let present: Vec<usize> = toks.iter().filter_map(|t| index.get(t).copied()).collect();
+        for i in 0..present.len() {
+            for j in i + 1..present.len() {
+                let (a, b) = if present[i] < present[j] {
+                    (present[i], present[j])
+                } else {
+                    (present[j], present[i])
+                };
+                if a != b {
+                    *w.entry((a, b)).or_insert(0.0) += 1.0;
+                }
+            }
+        }
+    }
+    let mut edges: Vec<GEdge> = w
+        .into_iter()
+        .filter(|(_, weight)| *weight >= 2.0)
+        .map(|((a, b), weight)| GEdge { a, b, weight })
+        .collect();
+    edges.sort_by_key(|e| (e.a, e.b));
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut degree = vec![0usize; n];
+    for e in &edges {
+        adj[e.a].push((e.b, e.weight));
+        adj[e.b].push((e.a, e.weight));
+        degree[e.a] += 1;
+        degree[e.b] += 1;
+    }
+    let communities = louvain(n, &adj);
+    let mut nodes: Vec<GNode> = topics
+        .into_iter()
+        .enumerate()
+        .map(|(i, (title, count))| GNode {
+            title: format!("{title} ({count})"),
+            page_type: "topic".to_string(),
+            rel_path: String::new(),
+            degree: degree[i],
+            community: communities.get(i).copied().unwrap_or(0),
+            x: 0.0,
+            y: 0.0,
+        })
+        .collect();
+    layout(&mut nodes, &edges);
+    Graph { nodes, edges, adj }
 }
 
 #[cfg(test)]
@@ -351,5 +451,17 @@ mod tests {
         assert_eq!(d.degree, 0);
         let ins = insights(&g);
         assert!(ins.iter().any(|i| i.kind == "gap"));
+    }
+
+    #[test]
+    fn library_graph_from_paths() {
+        let sources: Vec<String> = (0..6)
+            .map(|i| format!("raw/sources/Design_q/Storage/Unity/unity-guide-{i}.pdf"))
+            .chain((0..5).map(|i| format!("raw/sources/Design_q/Virtualization/VMware/vmware-nsx-{i}.pdf")))
+            .collect();
+        let g = library_graph(&sources);
+        assert!(g.nodes.iter().any(|n| n.title.starts_with("unity")));
+        assert!(g.nodes.iter().any(|n| n.title.starts_with("vmware")));
+        assert!(!g.edges.is_empty());
     }
 }
