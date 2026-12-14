@@ -40,6 +40,9 @@ pub struct Settings {
     pub ftp_password: String,
     #[serde(default)]
     pub ftp_path: String,
+    /// Local directory connected for recursive import.
+    #[serde(default)]
+    pub import_dir: String,
 }
 
 fn default_ftp_port() -> u16 {
@@ -62,6 +65,7 @@ impl Default for Settings {
             ftp_user: String::new(),
             ftp_password: String::new(),
             ftp_path: String::new(),
+            import_dir: String::new(),
         }
     }
 }
@@ -311,7 +315,11 @@ pub fn extract_text(path: &Path) -> Result<String, String> {
                 Err(_) => Err("PDF parser panicked on this file".to_string()),
             }
         }
-        _ => Err(format!("unsupported format .{ext} (supported: txt, md, pdf, csv, json, org)")),
+        "epub" => extract_epub_text(path),
+        "docx" => extract_docx_text(path),
+        _ => Err(format!(
+            "unsupported format .{ext} (supported: txt, md, pdf, csv, json, org, epub, docx)"
+        )),
     }
 }
 
@@ -337,4 +345,191 @@ mod tests {
         assert_eq!(sha256_hex(b"hello").len(), 64);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn extracts_epub_and_docx_text() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("llmwiki-zipdocs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let docx = dir.join("book.docx");
+        {
+            let file = std::fs::File::create(&docx).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"<w:document><w:body><w:p><w:r><w:t>Ownership &amp; borrowing</w:t></w:r></w:p></w:body></w:document>")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(extract_text(&docx).unwrap().contains("Ownership & borrowing"));
+
+        let epub = dir.join("book.epub");
+        {
+            let file = std::fs::File::create(&epub).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("OEBPS/ch1.xhtml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"<html><body><h1>Chapter One</h1><p>Graph search works.</p><script>ignore()</script></body></html>")
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let text = extract_text(&epub).unwrap();
+        assert!(text.contains("Chapter One"));
+        assert!(text.contains("Graph search works."));
+        assert!(!text.contains("ignore()"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+fn read_zip_entry(
+    archive: &mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
+    name: &str,
+) -> Option<String> {
+    use std::io::Read;
+    let mut file = archive.by_name(name).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::io::Cursor<Vec<u8>>>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
+    zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("cannot open zip-based document: {e}"))
+}
+
+fn extract_docx_text(path: &Path) -> Result<String, String> {
+    let mut archive = open_zip(path)?;
+    let xml = read_zip_entry(&mut archive, "word/document.xml")
+        .ok_or_else(|| "DOCX has no word/document.xml".to_string())?;
+    let text = xml_to_text(&xml);
+    if text.trim().is_empty() {
+        Err("DOCX contained no readable text".to_string())
+    } else {
+        Ok(text)
+    }
+}
+
+fn extract_epub_text(path: &Path) -> Result<String, String> {
+    let mut archive = open_zip(path)?;
+    let mut names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            (lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm"))
+                && !lower.ends_with("nav.xhtml")
+                && !lower.ends_with("toc.xhtml")
+        })
+        .collect();
+    names.sort();
+    let mut out = String::new();
+    for name in names {
+        if let Some(html) = read_zip_entry(&mut archive, &name) {
+            let text = xml_to_text(&html);
+            if !text.trim().is_empty() {
+                out.push_str(&text);
+                out.push_str("\n\n");
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        Err("EPUB contained no readable XHTML text".to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+/// Small dependency-free XHTML/XML-to-text conversion for EPUB and DOCX.
+/// It preserves paragraph breaks and decodes the common XML entities.
+fn xml_to_text(xml: &str) -> String {
+    let mut prepared = xml.to_string();
+    for tag in ["</p>", "</w:p>", "</div>", "</li>", "</h1>", "</h2>", "</h3>", "</h4>", "</tr>"] {
+        prepared = prepared.replace(tag, "\n");
+    }
+    prepared = prepared.replace("<br/>", "\n").replace("<br />", "\n");
+
+    // Drop script/style bodies before stripping tags.
+    for tag in ["script", "style"] {
+        loop {
+            let lower = prepared.to_lowercase();
+            let Some(start) = lower.find(&format!("<{tag}")) else { break };
+            let Some(end_rel) = lower[start..].find(&format!("</{tag}>")) else { break };
+            let end = start + end_rel + tag.len() + 3;
+            prepared.replace_range(start..end, " ");
+        }
+    }
+
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in prepared.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+
+    let decoded = decode_xml_entities(&out);
+    let mut lines: Vec<String> = Vec::new();
+    for line in decoded.lines() {
+        let clean = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            if lines.last().map(|l: &String| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(clean);
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let Some(end) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        if end > 12 {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        }
+        let entity = &tail[1..end];
+        let replacement = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(c) = replacement {
+            out.push(c);
+        } else {
+            out.push_str(&tail[..=end]);
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }

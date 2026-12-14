@@ -2,6 +2,7 @@
 //! llama-server, Ollama, LM Studio, or any compatible endpoint), a managed
 //! llama-server process, and a GGUF model downloader.
 
+use crate::applog;
 use crate::store::Settings;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -59,15 +60,28 @@ pub fn chat_multi(
         "chat_template_kwargs": {"enable_thinking": false},
     });
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    applog::info(
+        "llm",
+        &format!(
+            "POST {url} model={} messages={} max_tokens={max_tokens}",
+            cfg.model_label,
+            messages.len()
+        ),
+    );
     let resp = client(1200)
         .post(&url)
         .json(&body)
         .send()
-        .map_err(|e| format!("cannot reach the LLM at {url}: {e}"))?;
+        .map_err(|e| {
+            applog::error("llm", &format!("cannot reach LLM at {url}: {e}"));
+            format!("cannot reach the LLM at {url}: {e}")
+        })?;
     if !resp.status().is_success() {
         let st = resp.status();
         let text = resp.text().unwrap_or_default();
-        return Err(format!("LLM returned {st}: {}", &text[..text.len().min(300)]));
+        let msg = format!("LLM returned {st}: {}", &text[..text.len().min(300)]);
+        applog::error("llm", &msg);
+        return Err(msg);
     }
     let v: serde_json::Value = resp
         .json()
@@ -75,7 +89,12 @@ pub fn chat_multi(
     let content = v["choices"][0]["message"]["content"]
         .as_str()
         .ok_or("LLM response has no message content")?;
-    Ok(strip_thinking(content))
+    let answer = strip_thinking(content);
+    applog::info(
+        "llm",
+        &format!("chat completion ok: {} characters", answer.chars().count()),
+    );
+    Ok(answer)
 }
 
 /// Qwen3.x models may emit <think>…</think>; drop it for wiki work.
@@ -108,6 +127,46 @@ pub fn health(cfg: &Settings) -> bool {
             .send()
             .map(|r| r.status().is_success())
             .unwrap_or(false)
+}
+
+/// If the configured endpoint is local and not answering, launch the
+/// managed llama-server and return its handle. The caller keeps the handle
+/// alive for the job; dropping it stops the server. If a server is already
+/// answering, returns None and leaves that server alone.
+pub fn ensure_local_server(cfg: &Settings) -> Result<Option<ServerHandle>, String> {
+    if health(cfg) {
+        applog::info("llm", &format!("endpoint {} is reachable", cfg.base_url));
+        return Ok(None);
+    }
+    let lower = cfg.base_url.to_lowercase();
+    let is_local = lower.contains("127.0.0.1")
+        || lower.contains("localhost")
+        || lower.contains("[::1]");
+    if !is_local {
+        let msg = format!(
+            "LLM endpoint {} is not reachable. It is not a local endpoint, so the app will not auto-start llama-server for it. Check the endpoint in Settings.",
+            cfg.base_url
+        );
+        applog::error("llm", &msg);
+        return Err(msg);
+    }
+    applog::warn(
+        "llm",
+        &format!(
+            "endpoint {} is not reachable; auto-starting llama-server on port {}",
+            cfg.base_url, cfg.port
+        ),
+    );
+    match ServerHandle::launch(cfg) {
+        Ok(handle) => {
+            applog::info("llm", "llama-server auto-started and healthy");
+            Ok(Some(handle))
+        }
+        Err(e) => {
+            applog::error("llm", &format!("llama-server auto-start failed: {e}"));
+            Err(e)
+        }
+    }
 }
 
 /// Find llama-server: configured path → beside this executable → PATH.
@@ -150,6 +209,7 @@ impl ServerHandle {
     /// Launch llama-server with the configured GGUF model and wait for health.
     pub fn launch(cfg: &Settings) -> Result<ServerHandle, String> {
         if health(cfg) {
+            applog::info("llm", "llama-server already running; reusing it");
             return Ok(ServerHandle { child: None, port: cfg.port });
         }
         let bin = find_server_bin(cfg).ok_or_else(|| {
@@ -163,6 +223,16 @@ impl ServerHandle {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        applog::info(
+            "llm",
+            &format!(
+                "starting {} with model {} on port {} (ctx {})",
+                bin.display(),
+                cfg.model_path,
+                cfg.port,
+                cfg.ctx_size
+            ),
+        );
         let child = Command::new(&bin)
             .arg("-m")
             .arg(&cfg.model_path)
@@ -181,6 +251,7 @@ impl ServerHandle {
         let mut handle = ServerHandle { child: Some(child), port: cfg.port };
         for _ in 0..120 {
             if health(cfg) {
+                applog::info("llm", "llama-server is healthy");
                 return Ok(handle);
             }
             std::thread::sleep(std::time::Duration::from_millis(500));

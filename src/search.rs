@@ -73,3 +73,100 @@ mod tests {
         assert_eq!(hits[0].0, 0);
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct SourceHit {
+    pub rel_path: String,
+    pub score: f64,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SourceSearchStats {
+    pub scanned: usize,
+    pub skipped_large: usize,
+    pub errors: Vec<String>,
+}
+
+/// Search the raw source documents themselves. This is important before
+/// ingest has created wiki pages: Search should still find the user's books
+/// and documents instead of appearing broken on an empty wiki.
+pub fn search_sources(
+    project: &crate::store::Project,
+    query: &str,
+    limit: usize,
+) -> (Vec<SourceHit>, SourceSearchStats) {
+    let terms = tokenize(query);
+    let mut stats = SourceSearchStats::default();
+    if terms.is_empty() {
+        return (Vec::new(), stats);
+    }
+    let mut hits = Vec::new();
+    for rel in project.list_sources() {
+        if !crate::folder_import::is_supported_rel(&rel) {
+            continue;
+        }
+        let abs = project.root.join(&rel);
+        let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+        if size > 50 * 1024 * 1024 {
+            stats.skipped_large += 1;
+            continue;
+        }
+        stats.scanned += 1;
+        let text = match crate::store::extract_text(&abs) {
+            Ok(t) => t,
+            Err(e) => {
+                if stats.errors.len() < 10 {
+                    stats.errors.push(format!("{rel}: {e}"));
+                }
+                continue;
+            }
+        };
+        let lower = text.to_lowercase();
+        let rel_lower = rel.to_lowercase();
+        let mut score = 0.0;
+        let mut first_pos: Option<usize> = None;
+        for term in &terms {
+            if rel_lower.contains(term.as_str()) {
+                score += 8.0;
+            }
+            let count = lower.matches(term.as_str()).count();
+            if count > 0 {
+                score += count.min(25) as f64;
+                if first_pos.is_none() {
+                    first_pos = lower.find(term.as_str());
+                }
+            }
+        }
+        if score <= 0.0 {
+            continue;
+        }
+        let snippet = if let Some(pos) = first_pos {
+            let start = lower[..pos]
+                .char_indices()
+                .rev()
+                .nth(90)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let end = lower[pos..]
+                .char_indices()
+                .nth(220)
+                .map(|(i, _)| pos + i)
+                .unwrap_or(lower.len());
+            lower[start..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            String::new()
+        };
+        hits.push(SourceHit {
+            rel_path: rel,
+            score,
+            snippet,
+        });
+    }
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.truncate(limit);
+    (hits, stats)
+}

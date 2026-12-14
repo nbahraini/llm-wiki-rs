@@ -1,6 +1,6 @@
 [package]
 name = "llm-wiki-rs"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "LLM Wiki — Rust port: turns documents into an organized, interlinked knowledge base with a fully local LLM (llama.cpp + Qwen3.5-4B, CPU-friendly, <8GB RAM)"
 
@@ -17,6 +17,7 @@ tokio = { version = "1", features = ["full"] }
 grammers-client = "0.7"
 grammers-session = "0.7"
 suppaftp = "7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

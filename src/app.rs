@@ -4,7 +4,7 @@ use crate::graph::{self, Graph};
 use crate::model::WikiPage;
 use crate::store::{ChatMsg, Conversation, Project, Settings};
 use crate::telegram::{TgChat, TgClient, TgFile};
-use crate::{ftp, ingest, llm, search, telegram};
+use crate::{applog, folder_import, ftp, ingest, llm, search, telegram};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -17,6 +17,7 @@ enum View {
     Graph,
     Chat,
     Lint,
+    Log,
     Settings,
 }
 
@@ -40,7 +41,9 @@ enum JobMsg {
     ChatDone(Result<String, String>),
     Download(u64, u64),
     DownloadDone(Result<(), String>),
-    ServerDone(Result<String, String>),
+    ServerDone(Result<(llm::ServerHandle, String), String>),
+    FolderImported(Result<folder_import::FolderImportReport, String>, bool),
+    Diagnostics(String),
 }
 
 pub struct WikiApp {
@@ -80,6 +83,13 @@ pub struct WikiApp {
     tg_username: String,
     ftp_entries: Vec<ftp::FtpEntry>,
     ftp_busy: bool,
+    folder_busy: bool,
+    ingest_after_folder: bool,
+    log_lines: Vec<String>,
+    log_filter: String,
+    source_search_results: Vec<search::SourceHit>,
+    search_summary: String,
+    last_refresh_counts: (usize, usize, usize, usize),
 }
 
 impl Default for WikiApp {
@@ -124,6 +134,13 @@ impl Default for WikiApp {
             tg_username: String::new(),
             ftp_entries: Vec::new(),
             ftp_busy: false,
+            folder_busy: false,
+            ingest_after_folder: false,
+            log_lines: Vec::new(),
+            log_filter: String::new(),
+            source_search_results: Vec::new(),
+            search_summary: String::new(),
+            last_refresh_counts: (usize::MAX, usize::MAX, usize::MAX, usize::MAX),
         }
     }
 }
@@ -159,17 +176,29 @@ impl WikiApp {
             return;
         }
         let path = PathBuf::from(&self.project_path);
-        let project = if Project::is_project(&path) {
+        applog::init(path.join(".llmwiki").join("app.log"));
+        applog::info("app", &format!("opening project {}", path.display()));
+        let existed = Project::is_project(&path);
+        let project = if existed {
             Project::open(&path)
         } else {
             match Project::create(&path) {
                 Ok(p) => p,
                 Err(e) => {
+                    applog::error("app", &format!("cannot create project {}: {e}", path.display()));
                     self.status = format!("Cannot create project: {e}");
                     return;
                 }
             }
         };
+        applog::info(
+            "app",
+            if existed {
+                "existing project opened"
+            } else {
+                "new project created"
+            },
+        );
         self.settings = project.load_settings();
         if self.settings.model_path.is_empty() {
             let home = std::env::var("HOME")
@@ -183,15 +212,56 @@ impl WikiApp {
             }
         }
         self.conversations = project.load_conversations();
+        applog::info(
+            "settings",
+            &format!(
+                "endpoint={} model={} port={} ctx={} model_path={} model_exists={} server_bin={} connected_dir={}",
+                self.settings.base_url,
+                self.settings.model_label,
+                self.settings.port,
+                self.settings.ctx_size,
+                if self.settings.model_path.is_empty() { "(empty)" } else { &self.settings.model_path },
+                !self.settings.model_path.is_empty()
+                    && Path::new(&self.settings.model_path).exists(),
+                if self.settings.server_bin.is_empty() { "(auto-detect)" } else { &self.settings.server_bin },
+                if self.settings.import_dir.is_empty() { "(none)" } else { &self.settings.import_dir },
+            ),
+        );
         self.project = Some(project);
         self.refresh_pages();
+    }
+
+    fn log_activity(&mut self, level: &str, area: &str, message: String) {
+        applog::log(level, area, &message);
+        self.activity.push(message);
+        if self.activity.len() > 100 {
+            self.activity.remove(0);
+        }
     }
 
     fn refresh_pages(&mut self) {
         if let Some(p) = &self.project {
             self.pages = p.list_pages();
             self.graph = Some(graph::build_graph(&self.pages));
+            let sources = p.list_sources().len();
+            let nodes = self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
+            let edges = self.graph.as_ref().map(|g| g.edges.len()).unwrap_or(0);
+            let counts = (self.pages.len(), sources, nodes, edges);
+            if counts != self.last_refresh_counts {
+                self.last_refresh_counts = counts;
+                applog::info(
+                    "project",
+                    &format!(
+                        "refreshed: {} wiki pages, {} raw sources, graph {} nodes / {} edges",
+                        counts.0, counts.1, counts.2, counts.3
+                    ),
+                );
+            }
         }
+    }
+
+    fn reload_log(&mut self) {
+        self.log_lines = applog::tail(600);
     }
 
     fn job_channel(&mut self) -> Sender<JobMsg> {
@@ -217,89 +287,163 @@ impl WikiApp {
                     self.tg_busy = false;
                     match res {
                         Ok(TgOp::Connected(authorized)) => {
-                            self.activity.push(format!(
-                                "Telegram connected (authorized: {authorized})"
-                            ));
+                            self.log_activity(
+                                "INFO",
+                                "telegram",
+                                format!("Telegram connected (authorized: {authorized})"),
+                            );
                         }
                         Ok(TgOp::CodeSent) => {
-                            self.activity.push("Telegram: login code sent".to_string());
+                            self.log_activity("INFO", "telegram", "Telegram: login code sent".to_string());
                         }
                         Ok(TgOp::SignedIn(true)) => {
-                            self.activity.push("Telegram: signed in".to_string());
+                            self.log_activity("INFO", "telegram", "Telegram: signed in".to_string());
                         }
                         Ok(TgOp::SignedIn(false)) => {
                             self.tg_need_password = true;
-                            self.activity
-                                .push("Telegram: enter your two-step password".to_string());
+                            self.log_activity(
+                                "WARN",
+                                "telegram",
+                                "Telegram: enter your two-step password".to_string(),
+                            );
                         }
                         Ok(TgOp::PasswordDone) => {
                             self.tg_need_password = false;
-                            self.activity.push("Telegram: signed in".to_string());
+                            self.log_activity("INFO", "telegram", "Telegram: signed in".to_string());
                         }
                         Ok(TgOp::Chats(chats)) => {
+                            let count = chats.len();
                             for ch in chats {
                                 if !self.tg_chats.iter().any(|c| c.id == ch.id) {
                                     self.tg_chats.push(ch);
                                 }
                             }
+                            self.log_activity(
+                                "INFO",
+                                "telegram",
+                                format!("Telegram: received {count} chats; {} known", self.tg_chats.len()),
+                            );
                         }
                         Ok(TgOp::Files(files)) => {
+                            self.log_activity(
+                                "INFO",
+                                "telegram",
+                                format!("Telegram: {} document files listed", files.len()),
+                            );
                             self.tg_files = files;
                         }
                         Ok(TgOp::Downloaded(rel)) => {
-                            self.activity.push(format!("Telegram: downloaded {rel}"));
+                            self.log_activity(
+                                "INFO",
+                                "telegram",
+                                format!("Telegram: downloaded {rel}"),
+                            );
                             self.refresh_pages();
                             self.start_ingest(vec![rel]);
                         }
                         Err(e) => {
-                            self.activity.push(format!("Telegram error: {e}"));
+                            self.log_activity("ERROR", "telegram", format!("Telegram error: {e}"));
+                            self.status = format!("Telegram error: {e}");
                         }
                     }
                 }
                 JobMsg::TgConnectFailed(e) => {
                     self.tg_busy = false;
-                    self.activity.push(format!("Telegram connect failed: {e}"));
+                    self.log_activity(
+                        "ERROR",
+                        "telegram",
+                        format!("Telegram connect failed: {e}"),
+                    );
+                    self.status = format!("Telegram connect failed: {e}");
                 }
                 JobMsg::FtpListed(res) => {
                     self.ftp_busy = false;
                     match res {
                         Ok(entries) => {
-                            self.activity
-                                .push(format!("FTP: {} entries listed", entries.len()));
+                            self.log_activity(
+                                "INFO",
+                                "ftp",
+                                format!("FTP: {} entries listed", entries.len()),
+                            );
                             self.ftp_entries = entries;
                         }
-                        Err(e) => self.activity.push(format!("FTP error: {e}")),
+                        Err(e) => {
+                            self.log_activity("ERROR", "ftp", format!("FTP error: {e}"));
+                            self.status = format!("FTP error: {e}");
+                        }
                     }
                 }
                 JobMsg::FtpDownloaded(res) => {
                     self.ftp_busy = false;
                     match res {
                         Ok(rel) => {
-                            self.activity.push(format!("FTP: downloaded {rel}"));
+                            self.log_activity("INFO", "ftp", format!("FTP: downloaded {rel}"));
                             self.refresh_pages();
                             self.start_ingest(vec![rel]);
                         }
-                        Err(e) => self.activity.push(format!("FTP error: {e}")),
+                        Err(e) => {
+                            self.log_activity("ERROR", "ftp", format!("FTP error: {e}"));
+                            self.status = format!("FTP error: {e}");
+                        }
                     }
+                }
+                JobMsg::FolderImported(res, ingest_after) => {
+                    self.folder_busy = false;
+                    match res {
+                        Ok(report) => {
+                            let changed = report.changed_sources();
+                            self.log_activity("INFO", "folder-import", report.summary());
+                            self.status = report.summary();
+                            self.refresh_pages();
+                            if ingest_after {
+                                if changed.is_empty() {
+                                    self.log_activity(
+                                        "INFO",
+                                        "folder-import",
+                                        "No new or changed files to ingest".to_string(),
+                                    );
+                                } else {
+                                    self.start_ingest(changed);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.log_activity(
+                                "ERROR",
+                                "folder-import",
+                                format!("Folder import failed: {e}"),
+                            );
+                            self.status = format!("Folder import failed: {e}");
+                        }
+                    }
+                }
+                JobMsg::Diagnostics(text) => {
+                    self.log_activity("INFO", "diagnostics", text.clone());
+                    self.status = text;
+                    self.reload_log();
                 }
                 JobMsg::Progress(s) => {
                     self.status = s.clone();
-                    self.activity.push(s);
-                    if self.activity.len() > 30 {
-                        self.activity.remove(0);
-                    }
+                    self.log_activity("INFO", "job", s);
                 }
                 JobMsg::IngestDone(src, res) => match res {
                     Ok(msg) => {
-                        self.activity.push(format!("✓ {src}: {msg}"));
+                        self.log_activity("INFO", "ingest", format!("✓ {src}: {msg}"));
                         self.refresh_pages();
                     }
-                    Err(e) => self.activity.push(format!("✗ {src}: {e}")),
+                    Err(e) => {
+                        self.log_activity("ERROR", "ingest", format!("✗ {src}: {e}"));
+                        self.status = format!("Ingest failed for {src}: {e}");
+                    }
                 },
                 JobMsg::ChatDone(res) => {
                     self.busy = false;
                     match res {
                         Ok(answer) => {
+                            applog::info(
+                                "chat",
+                                &format!("answer received: {} characters", answer.chars().count()),
+                            );
                             if let Some(conv) = self.conversations.get_mut(self.active_conv) {
                                 conv.messages.push(ChatMsg {
                                     role: "assistant".to_string(),
@@ -309,8 +453,25 @@ impl WikiApp {
                             if let Some(p) = &self.project {
                                 p.save_conversations(&self.conversations);
                             }
+                            self.status = "Chat answer ready".to_string();
                         }
-                        Err(e) => self.status = format!("Chat failed: {e}"),
+                        Err(e) => {
+                            self.log_activity("ERROR", "chat", format!("Chat failed: {e}"));
+                            self.status = format!("Chat failed: {e}");
+                            if let Some(conv) = self.conversations.get_mut(self.active_conv) {
+                                conv.messages.push(ChatMsg {
+                                    role: "assistant".to_string(),
+                                    content: format!(
+                                        "⚠ Chat failed: {e}
+
+Open the Log tab for diagnostics. Chat needs the LLM endpoint reachable and, for grounded answers, ingested wiki pages."
+                                    ),
+                                });
+                            }
+                            if let Some(p) = &self.project {
+                                p.save_conversations(&self.conversations);
+                            }
+                        }
                     }
                 }
                 JobMsg::Download(done, total) => {
@@ -322,17 +483,34 @@ impl WikiApp {
                     self.downloading = false;
                     match res {
                         Ok(()) => {
+                            self.log_activity("INFO", "model", "Model downloaded".to_string());
                             self.status = "Model downloaded".to_string();
                             if let Some(p) = &self.project {
                                 self.settings = p.load_settings();
                             }
                         }
-                        Err(e) => self.status = format!("Download failed: {e}"),
+                        Err(e) => {
+                            self.log_activity(
+                                "ERROR",
+                                "model",
+                                format!("Model download failed: {e}"),
+                            );
+                            self.status = format!("Download failed: {e}");
+                        }
                     }
                 }
                 JobMsg::ServerDone(res) => match res {
-                    Ok(msg) => self.server_state = msg,
-                    Err(e) => self.server_state = format!("LLM server error: {e}"),
+                    Ok((handle, msg)) => {
+                        // Keep the handle in the app. Dropping it would kill
+                        // the managed llama-server process.
+                        self.server = Some(handle);
+                        self.server_state = msg.clone();
+                        self.log_activity("INFO", "llm", msg);
+                    }
+                    Err(e) => {
+                        self.server_state = format!("LLM server error: {e}");
+                        self.log_activity("ERROR", "llm", format!("LLM server error: {e}"));
+                    }
                 },
             }
         }
@@ -354,6 +532,7 @@ impl WikiApp {
         F: FnOnce(&mut TgClient) -> Result<TgOp, String> + Send + 'static,
     {
         let Some(mut client) = self.tg.take() else {
+            applog::warn("telegram", "operation ignored: Telegram is not connected");
             return;
         };
         let tx = self.job_channel();
@@ -366,9 +545,14 @@ impl WikiApp {
 
     fn tg_connect(&mut self) {
         if self.tg_busy {
+            applog::warn("telegram", "connect ignored: another Telegram operation is running");
             return;
         }
         let Some(project) = &self.project else { return };
+        applog::info(
+            "telegram",
+            &format!("connecting helper (api_id configured: {})", self.settings.tg_api_id != 0),
+        );
         let session = project.root.join(".llmwiki").join("telegram.session");
         let api_id = self.settings.tg_api_id;
         let api_hash = self.settings.tg_api_hash.clone();
@@ -399,17 +583,75 @@ impl WikiApp {
         }
     }
 
+    fn start_folder_import(&mut self, dir: PathBuf) {
+        if self.folder_busy {
+            applog::warn("folder-import", "import ignored: a folder import is already running");
+            return;
+        }
+        let Some(project) = &self.project else { return };
+        let root = project.root.clone();
+        let ingest_after = self.ingest_after_folder;
+        self.settings.import_dir = dir.to_string_lossy().to_string();
+        project.save_settings(&self.settings);
+        applog::info(
+            "folder-import",
+            &format!(
+                "connected directory set to {}; ingest_after={ingest_after}",
+                dir.display()
+            ),
+        );
+        let tx = self.job_channel();
+        self.folder_busy = true;
+        self.status = format!("Scanning {} recursively…", dir.display());
+        std::thread::spawn(move || {
+            let project = Project::open(&root);
+            let res = folder_import::import_directory(&project, &dir);
+            let _ = tx.send(JobMsg::FolderImported(res, ingest_after));
+        });
+    }
+
     fn start_ingest(&mut self, sources: Vec<String>) {
-        if self.busy || sources.is_empty() {
+        if self.busy {
+            applog::warn(
+                "ingest",
+                &format!("ingest request ignored: another job is running ({} sources)", sources.len()),
+            );
+            self.status = "Another job is already running — see Log".to_string();
+            return;
+        }
+        if sources.is_empty() {
+            applog::warn("ingest", "ingest request ignored: no sources selected");
             return;
         }
         let Some(project) = &self.project else { return };
         let root = project.root.clone();
         let cfg = self.settings.clone();
+        applog::info(
+            "ingest",
+            &format!(
+                "queue started: {} source(s), endpoint={}, model={}",
+                sources.len(),
+                cfg.base_url,
+                cfg.model_label
+            ),
+        );
+        for src in &sources {
+            applog::info("ingest", &format!("queued {src}"));
+        }
         let tx = self.job_channel();
         self.busy = true;
         std::thread::spawn(move || {
             let project = Project::open(&root);
+            let _server_guard = match llm::ensure_local_server(&cfg) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    for src in &sources {
+                        let _ = tx.send(JobMsg::IngestDone(src.clone(), Err(e.clone())));
+                    }
+                    let _ = tx.send(JobMsg::Progress("Queue finished".to_string()));
+                    return;
+                }
+            };
             for src in &sources {
                 let tx2 = tx.clone();
                 let mut progress = move |s: &str| {
@@ -426,9 +668,26 @@ impl WikiApp {
 
     fn ask_chat(&mut self) {
         let question = self.chat_input.trim().to_string();
-        if question.is_empty() || self.busy {
+        if question.is_empty() {
+            applog::warn("chat", "ask ignored: empty question");
             return;
         }
+        if self.busy {
+            applog::warn("chat", "ask ignored: another job is running");
+            self.status = "Another job is already running — see Log".to_string();
+            return;
+        }
+        self.refresh_pages();
+        applog::info(
+            "chat",
+            &format!(
+                "question received ({} chars); {} wiki pages; endpoint={}; model={}",
+                question.chars().count(),
+                self.pages.len(),
+                self.settings.base_url,
+                self.settings.model_label
+            ),
+        );
         if self.conversations.is_empty() {
             self.conversations.push(Conversation {
                 title: "New conversation".to_string(),
@@ -460,7 +719,26 @@ impl WikiApp {
         let tx = self.job_channel();
         self.busy = true;
         std::thread::spawn(move || {
+            let _server_guard = match llm::ensure_local_server(&cfg) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    let _ = tx.send(JobMsg::ChatDone(Err(e)));
+                    return;
+                }
+            };
             let hits = search::search(&pages, g.as_ref(), &question, 5);
+            applog::info(
+                "chat",
+                &format!(
+                    "retrieval: {} hit(s) from {} pages: {}",
+                    hits.len(),
+                    pages.len(),
+                    hits.iter()
+                        .map(|(i, score)| format!("{} ({score:.1})", pages[*i].title))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
             let mut context = String::new();
             for (i, _) in &hits {
                 context.push_str(&format!(
@@ -490,7 +768,7 @@ impl eframe::App for WikiApp {
             self.ensure_project();
         }
         self.poll_jobs();
-        if self.busy || self.downloading {
+        if self.busy || self.downloading || self.folder_busy || self.tg_busy || self.ftp_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
 
@@ -511,6 +789,7 @@ impl eframe::App for WikiApp {
                         (View::Graph, "Graph"),
                         (View::Chat, "Chat"),
                         (View::Lint, "Lint"),
+                        (View::Log, "Log"),
                         (View::Settings, "Settings"),
                     ] {
                         let selected = self.view == view;
@@ -534,6 +813,31 @@ impl eframe::App for WikiApp {
             });
         if let Some(v) = go {
             self.view = v;
+            let name = match v {
+                View::Wiki => "Wiki",
+                View::Sources => "Sources",
+                View::Search => "Search",
+                View::Graph => "Graph",
+                View::Chat => "Chat",
+                View::Lint => "Lint",
+                View::Log => "Log",
+                View::Settings => "Settings",
+            };
+            applog::info("ui", &format!("opened {name} view"));
+            if matches!(v, View::Search | View::Graph | View::Chat | View::Sources) {
+                self.refresh_pages();
+            }
+            if v == View::Graph {
+                let nodes = self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
+                let edges = self.graph.as_ref().map(|g| g.edges.len()).unwrap_or(0);
+                applog::info(
+                    "graph",
+                    &format!("graph view: {} pages, {nodes} nodes, {edges} edges", self.pages.len()),
+                );
+            }
+            if v == View::Log {
+                self.reload_log();
+            }
         }
 
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
@@ -552,6 +856,7 @@ impl eframe::App for WikiApp {
             View::Graph => self.graph_view(ctx),
             View::Chat => self.chat_view(ctx),
             View::Lint => self.lint_view(ctx),
+            View::Log => self.log_view(ctx),
             View::Settings => self.settings_view(ctx),
         }
     }
@@ -647,6 +952,8 @@ impl WikiApp {
         let mut ftp_list_click = false;
         let mut ftp_download: Option<String> = None;
         let mut save_settings = false;
+        let mut choose_folder = false;
+        let mut rescan_folder = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Sources");
@@ -655,6 +962,46 @@ impl WikiApp {
                 }
                 if ui.button("Refresh").clicked() {
                     self.refresh_pages();
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Connected directory (recursive)").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Choose a folder and the app scans it and every subdirectory, copies supported documents into raw/sources while preserving the folder structure, and remembers the directory so you can rescan it later. Supported: txt, md, pdf, epub, docx, csv, json, log, org.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Directory:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.import_dir)
+                        .desired_width(520.0),
+                );
+                if ui
+                    .add_enabled(!self.folder_busy, egui::Button::new("Choose folder…"))
+                    .clicked()
+                {
+                    choose_folder = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.folder_busy && !self.settings.import_dir.trim().is_empty(),
+                        egui::Button::new("Scan / rescan"),
+                    )
+                    .clicked()
+                {
+                    rescan_folder = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.ingest_after_folder,
+                    "Ingest new/changed files after adding (can take a long time for many books)",
+                );
+                if self.folder_busy {
+                    ui.label("Scanning directory…");
                 }
             });
             ui.separator();
@@ -672,23 +1019,45 @@ impl WikiApp {
                 };
             let pending: Vec<String> = sources
                 .iter()
-                .filter(|s| !cached_pages.contains(*s))
+                .filter(|s| {
+                    !cached_pages.contains(*s) && folder_import::is_supported_rel(s)
+                })
                 .cloned()
                 .collect();
-            if ui
-                .add_enabled(!pending.is_empty() && !self.busy, egui::Button::new("Ingest all pending"))
-                .clicked()
-            {
-                ingest = pending.clone();
-            }
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} source file(s), {} pending ingest, {} wiki page(s)",
+                    sources.len(),
+                    pending.len(),
+                    self.pages.len()
+                ));
+                if ui
+                    .add_enabled(
+                        !pending.is_empty() && !self.busy,
+                        egui::Button::new(format!("Ingest all pending ({})", pending.len())),
+                    )
+                    .clicked()
+                {
+                    ingest = pending.clone();
+                }
+            });
             ui.add_space(6.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for s in &sources {
                     ui.horizontal(|ui| {
                         let done = cached_pages.contains(s);
-                        ui.label(if done { "✓" } else { "•" });
+                        let supported = folder_import::is_supported_rel(s);
+                        ui.label(if done {
+                            "✓"
+                        } else if supported {
+                            "•"
+                        } else {
+                            "⊘"
+                        });
                         ui.label(s);
-                        if !done
+                        if !supported {
+                            ui.label(egui::RichText::new("unsupported format").small().weak());
+                        } else if !done
                             && ui
                                 .add_enabled(!self.busy, egui::Button::new("Ingest"))
                                 .clicked()
@@ -698,7 +1067,7 @@ impl WikiApp {
                     });
                 }
                 if sources.is_empty() {
-                    ui.label("No sources yet — add documents (txt, md, pdf, csv, json, org).");
+                    ui.label("No sources yet — connect a directory above, or add documents (txt, md, pdf, epub, docx, csv, json, org).");
                 }
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new("Activity").strong());
@@ -928,6 +1297,13 @@ impl WikiApp {
             }
         }
         if ftp_list_click {
+            applog::info(
+                "ftp",
+                &format!(
+                    "connecting to {}:{} folder={}",
+                    self.settings.ftp_host, self.settings.ftp_port, self.settings.ftp_path
+                ),
+            );
             let cfg = self.ftp_cfg();
             let tx = self.job_channel();
             self.ftp_busy = true;
@@ -936,6 +1312,7 @@ impl WikiApp {
             });
         }
         if let Some(name) = ftp_download {
+            applog::info("ftp", &format!("download requested: {name}"));
             if let Some(p) = &self.project {
                 let cfg = self.ftp_cfg();
                 let dest = p.root.join("raw/sources").join(&name);
@@ -948,20 +1325,56 @@ impl WikiApp {
                 });
             }
         }
+        if choose_folder {
+            applog::info("folder-import", "folder picker opened");
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                self.start_folder_import(dir);
+            } else {
+                applog::info("folder-import", "folder picker cancelled");
+            }
+        }
+        if rescan_folder {
+            let dir = PathBuf::from(self.settings.import_dir.trim());
+            self.start_folder_import(dir);
+        }
         if add_files {
+            applog::info("sources", "file picker opened");
             if let Some(files) = rfd::FileDialog::new()
-                .add_filter("Documents", &["txt", "md", "pdf", "csv", "json", "org"])
+                .add_filter(
+                    "Documents",
+                    &["txt", "md", "markdown", "pdf", "epub", "docx", "csv", "json", "log", "org"],
+                )
                 .pick_files()
             {
                 if let Some(p) = &self.project {
+                    let mut added = 0usize;
                     for f in files {
                         if let Some(name) = f.file_name().map(|n| n.to_string_lossy().to_string()) {
                             let dest = p.root.join("raw/sources").join(&name);
-                            let _ = std::fs::copy(&f, &dest);
+                            match std::fs::copy(&f, &dest) {
+                                Ok(bytes) => {
+                                    added += 1;
+                                    applog::info(
+                                        "sources",
+                                        &format!("added raw/sources/{name} ({bytes} bytes)"),
+                                    );
+                                }
+                                Err(e) => applog::error(
+                                    "sources",
+                                    &format!("cannot copy {}: {e}", f.display()),
+                                ),
+                            }
                         }
                     }
-                    self.activity.push("Sources added".to_string());
+                    self.log_activity(
+                        "INFO",
+                        "sources",
+                        format!("Sources added: {added} file(s)"),
+                    );
+                    self.refresh_pages();
                 }
+            } else {
+                applog::info("sources", "file picker cancelled");
             }
         }
         if !ingest.is_empty() {
@@ -972,59 +1385,170 @@ impl WikiApp {
     fn search_view(&mut self, ctx: &egui::Context) {
         let mut run = false;
         let mut open: Option<String> = None;
+        let mut ingest_source: Option<String> = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Search");
             ui.horizontal(|ui| {
                 let resp = ui.text_edit_singleline(&mut self.search_query);
-                if ui.button("Search").clicked() || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                if ui.button("Search").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
                     run = true;
                 }
             });
             ui.label(
-                egui::RichText::new("Keyword search over titles, tags and bodies, expanded through the relevance graph.")
-                    .small()
-                    .weak(),
+                egui::RichText::new(
+                    "Searches wiki pages (titles, tags, bodies, graph expansion) and the raw source documents themselves, so books are findable even before ingest.",
+                )
+                .small()
+                .weak(),
             );
+            if !self.search_summary.is_empty() {
+                ui.label(egui::RichText::new(&self.search_summary).small());
+            }
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (i, score) in &self.search_results {
-                    let p = &self.pages[*i];
-                    if ui
-                        .selectable_label(false, format!("[{:.0}] [[{}]] — {}", score, p.title, p.rel_path))
-                        .clicked()
-                    {
-                        open = Some(p.rel_path.clone());
+                if !self.search_results.is_empty() {
+                    ui.label(egui::RichText::new("Wiki pages").strong());
+                    for (i, score) in &self.search_results {
+                        if let Some(p) = self.pages.get(*i) {
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    format!("[{score:.0}] [[{}]] — {}", p.title, p.rel_path),
+                                )
+                                .clicked()
+                            {
+                                open = Some(p.rel_path.clone());
+                            }
+                        }
                     }
+                    ui.add_space(10.0);
+                }
+                if !self.source_search_results.is_empty() {
+                    ui.label(egui::RichText::new("Raw source documents").strong());
+                    for hit in &self.source_search_results {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("[{:.0}] {}", hit.score, hit.rel_path));
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Ingest"))
+                                .clicked()
+                            {
+                                ingest_source = Some(hit.rel_path.clone());
+                            }
+                        });
+                        if !hit.snippet.is_empty() {
+                            ui.label(egui::RichText::new(&hit.snippet).small().weak());
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+                if self.search_results.is_empty()
+                    && self.source_search_results.is_empty()
+                    && !self.search_summary.is_empty()
+                {
+                    ui.label(
+                        "No matches. Check the spelling, add/connect a directory in Sources, or open Log to see exactly what was scanned.",
+                    );
                 }
             });
         });
         if run {
+            self.refresh_pages();
+            let query = self.search_query.clone();
+            let started = std::time::Instant::now();
             self.search_results =
-                search::search(&self.pages, self.graph.as_ref(), &self.search_query.clone(), 30);
+                search::search(&self.pages, self.graph.as_ref(), &query, 30);
+            let (source_hits, stats) = match &self.project {
+                Some(project) => search::search_sources(project, &query, 30),
+                None => Default::default(),
+            };
+            self.source_search_results = source_hits;
+            self.search_summary = format!(
+                "{} wiki hit(s), {} source hit(s); scanned {} pages and {} source documents in {:.2}s",
+                self.search_results.len(),
+                self.source_search_results.len(),
+                self.pages.len(),
+                stats.scanned,
+                started.elapsed().as_secs_f64()
+            );
+            applog::info(
+                "search",
+                &format!("query={query:?}; {}", self.search_summary),
+            );
+            if stats.skipped_large > 0 {
+                applog::warn(
+                    "search",
+                    &format!("skipped {} source(s) over 50 MB", stats.skipped_large),
+                );
+            }
+            for e in &stats.errors {
+                applog::warn("search", &format!("source scan error: {e}"));
+            }
         }
         if let Some(rel) = open {
+            applog::info("search", &format!("opened page {rel}"));
             self.selected_page = Some(rel);
             self.view = View::Wiki;
+        }
+        if let Some(rel) = ingest_source {
+            self.start_ingest(vec![rel]);
         }
     }
 
     fn graph_view(&mut self, ctx: &egui::Context) {
+        let mut go_sources = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Knowledge Graph");
                 ui.checkbox(&mut self.color_by_community, "Color by community");
                 if ui.button("Rebuild").clicked() {
                     self.refresh_pages();
+                    let nodes = self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
+                    let edges = self.graph.as_ref().map(|g| g.edges.len()).unwrap_or(0);
+                    applog::info(
+                        "graph",
+                        &format!("rebuilt: {} pages, {nodes} nodes, {edges} edges", self.pages.len()),
+                    );
                 }
             });
+            let source_count = self
+                .project
+                .as_ref()
+                .map(|p| p.list_sources().len())
+                .unwrap_or(0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Diagnostics: {} wiki page(s), {} raw source(s), {} graph node(s), {} edge(s). The graph is built from generated wiki pages, so sources must be ingested before connections appear.",
+                    self.pages.len(),
+                    source_count,
+                    self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0),
+                    self.graph.as_ref().map(|g| g.edges.len()).unwrap_or(0),
+                ))
+                .small()
+                .weak(),
+            );
             ui.separator();
             let Some(g) = &self.graph else {
                 ui.label("No graph yet.");
+                if ui.button("Go to Sources").clicked() {
+                    go_sources = true;
+                }
                 return;
             };
-            if g.nodes.is_empty() {
-                ui.label("No pages yet — ingest some sources first.");
+            if g.nodes.len() <= 1 {
+                ui.label(
+                    "The graph has only the overview page. Add/connect a directory in Sources, then ingest the pending files; entity/concept/source pages and their links will appear here.",
+                );
+                if ui.button("Go to Sources").clicked() {
+                    go_sources = true;
+                }
                 return;
+            }
+            if g.edges.is_empty() {
+                ui.label(
+                    "Pages exist, but no links or shared sources were found yet. Ingest more related sources or check page frontmatter/links in the Log/Lint views.",
+                );
             }
             let insights = graph::insights(g);
             let (rect, resp) = ui.allocate_exact_size(
@@ -1113,6 +1637,9 @@ impl WikiApp {
                 }
             });
         });
+        if go_sources {
+            self.view = View::Sources;
+        }
     }
 
     fn chat_view(&mut self, ctx: &egui::Context) {
@@ -1151,10 +1678,30 @@ impl WikiApp {
         let mut ask = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Chat");
+            ui.label(
+                egui::RichText::new(format!(
+                    "Diagnostics: {} wiki page(s) · endpoint {} · model {} · {}",
+                    self.pages.len(),
+                    self.settings.base_url,
+                    self.settings.model_label,
+                    self.server_state
+                ))
+                .small()
+                .weak(),
+            );
+            if self.pages.len() <= 1 {
+                ui.label(
+                    egui::RichText::new(
+                        "⚠ Almost no wiki context yet. Add/connect sources and ingest them first; otherwise chat can only say the wiki does not cover the question.",
+                    )
+                    .small(),
+                );
+            }
             ui.separator();
             let avail = ui.available_height() - 46.0;
             egui::ScrollArea::vertical()
                 .max_height(avail.max(100.0))
+                .min_scrolled_height(avail.max(100.0))
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     if let Some(conv) = self.conversations.get(self.active_conv) {
@@ -1211,9 +1758,155 @@ impl WikiApp {
             });
         });
         if run {
+            self.refresh_pages();
             if let Some(p) = &self.project {
                 self.lint_issues = ingest::lint(p);
+                applog::info(
+                    "lint",
+                    &format!("lint finished: {} issue(s)", self.lint_issues.len()),
+                );
+                for issue in &self.lint_issues {
+                    applog::warn("lint", issue);
+                }
             }
+        }
+    }
+
+    fn run_diagnostics(&mut self) {
+        self.refresh_pages();
+        let cfg = self.settings.clone();
+        let pages = self.pages.len();
+        let sources = self
+            .project
+            .as_ref()
+            .map(|p| p.list_sources().len())
+            .unwrap_or(0);
+        let nodes = self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
+        let edges = self.graph.as_ref().map(|g| g.edges.len()).unwrap_or(0);
+        let project_path = self
+            .project
+            .as_ref()
+            .map(|p| p.root.to_string_lossy().to_string())
+            .unwrap_or_else(|| "(none)".to_string());
+        applog::info("diagnostics", "diagnostics requested from Log view");
+        let tx = self.job_channel();
+        std::thread::spawn(move || {
+            let reachable = llm::health(&cfg);
+            let server_bin = llm::find_server_bin(&cfg)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "(not found)".to_string());
+            let model_exists = !cfg.model_path.is_empty()
+                && std::path::Path::new(&cfg.model_path).exists();
+            let text = format!(
+                "Diagnostics: project={project_path}; pages={pages}; sources={sources}; graph={nodes} nodes/{edges} edges; endpoint={} reachable={reachable}; model={} path={} exists={model_exists}; llama-server={server_bin}; connected_dir={}",
+                cfg.base_url,
+                cfg.model_label,
+                if cfg.model_path.is_empty() { "(empty)" } else { &cfg.model_path },
+                if cfg.import_dir.is_empty() { "(none)" } else { &cfg.import_dir },
+            );
+            let _ = tx.send(JobMsg::Diagnostics(text));
+        });
+    }
+
+    fn log_view(&mut self, ctx: &egui::Context) {
+        let mut refresh = false;
+        let mut clear = false;
+        let mut diagnostics = false;
+        let mut copy = false;
+        let mut open_folder = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Log / Troubleshooting");
+                if ui.button("Refresh").clicked() {
+                    refresh = true;
+                }
+                if ui.button("Run diagnostics").clicked() {
+                    diagnostics = true;
+                }
+                if ui.button("Copy log").clicked() {
+                    copy = true;
+                }
+                if ui.button("Open log folder").clicked() {
+                    open_folder = true;
+                }
+                if ui.button("Clear log").clicked() {
+                    clear = true;
+                }
+            });
+            ui.label(
+                egui::RichText::new(format!("Log file: {}", applog::path_string()))
+                    .small()
+                    .weak(),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "Project: {} · {} page(s) · {} source(s) · graph {} node(s)/{} edge(s) · endpoint {} · {}",
+                    self.project_path,
+                    self.pages.len(),
+                    self.project
+                        .as_ref()
+                        .map(|p| p.list_sources().len())
+                        .unwrap_or(0),
+                    self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0),
+                    self.graph.as_ref().map(|g| g.edges.len()).unwrap_or(0),
+                    self.settings.base_url,
+                    self.server_state
+                ))
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                ui.text_edit_singleline(&mut self.log_filter);
+            });
+            ui.separator();
+            let filter = self.log_filter.to_lowercase();
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let mut shown = 0usize;
+                    for line in &self.log_lines {
+                        if !filter.is_empty() && !line.to_lowercase().contains(&filter) {
+                            continue;
+                        }
+                        shown += 1;
+                        let mut text = egui::RichText::new(line).monospace().small();
+                        if line.contains("[ERROR]") {
+                            text = text.color(egui::Color32::from_rgb(255, 110, 110));
+                        } else if line.contains("[WARN]") {
+                            text = text.color(egui::Color32::from_rgb(255, 190, 90));
+                        }
+                        ui.label(text);
+                    }
+                    if shown == 0 {
+                        ui.label("No log lines match. Press Refresh or Run diagnostics.");
+                    }
+                });
+        });
+        if refresh {
+            applog::info("ui", "log refreshed");
+            self.reload_log();
+        }
+        if diagnostics {
+            self.run_diagnostics();
+        }
+        if copy {
+            self.reload_log();
+            ctx.copy_text(self.log_lines.join("\n"));
+            applog::info("ui", "log copied to clipboard");
+            self.status = "Log copied to clipboard".to_string();
+        }
+        if open_folder {
+            if let Some(path) = applog::path() {
+                if let Some(parent) = path.parent() {
+                    applog::info("ui", &format!("opening log folder {}", parent.display()));
+                    open_path(parent);
+                }
+            }
+        }
+        if clear {
+            applog::clear();
+            self.reload_log();
         }
     }
 
@@ -1330,7 +2023,12 @@ impl WikiApp {
             }
         }
         if open_project {
+            applog::info(
+                "settings",
+                &format!("open/create project requested: {}", self.project_path),
+            );
             self.project = None;
+            self.last_refresh_counts = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
             self.ensure_project();
         }
         if download_model {
@@ -1340,6 +2038,10 @@ impl WikiApp {
             let dest = Path::new(&home).join("llm-wiki-models").join(llm::MODEL_FILE);
             self.settings.model_path = dest.to_string_lossy().to_string();
             save = true;
+            applog::info(
+                "model",
+                &format!("model download started to {}", dest.display()),
+            );
             let tx = self.job_channel();
             self.downloading = true;
             self.download_pct = 0.0;
@@ -1357,47 +2059,64 @@ impl WikiApp {
             let cfg = self.settings.clone();
             let tx = self.job_channel();
             self.server_state = "Starting llama-server…".to_string();
+            applog::info(
+                "llm",
+                &format!(
+                    "manual llama-server start requested: endpoint={} port={} model_path={}",
+                    cfg.base_url, cfg.port, cfg.model_path
+                ),
+            );
             std::thread::spawn(move || {
-                let res = match llm::ServerHandle::launch(&cfg) {
-                    Ok(h) => {
-                        // Keep the handle alive by leaking it into a static slot is
-                        // complex; instead report and let the process run detached
-                        // is wrong — so we hand it back via a global.
-                        SERVER_SLOT.with(|slot| {
-                            *slot.borrow_mut() = Some(h);
-                        });
-                        Ok(format!(
-                            "LLM server: running on port {} ({})",
-                            cfg.port, cfg.model_label
-                        ))
-                    }
-                    Err(e) => Err(e),
-                };
+                let res = llm::ServerHandle::launch(&cfg).map(|handle| {
+                    let msg = format!(
+                        "LLM server: running on port {} ({})",
+                        cfg.port, cfg.model_label
+                    );
+                    (handle, msg)
+                });
                 let _ = tx.send(JobMsg::ServerDone(res));
             });
         }
         if stop_server {
             if let Some(mut h) = self.server.take() {
                 h.stop();
+                applog::info("llm", "managed llama-server stopped by user");
+            } else {
+                applog::warn(
+                    "llm",
+                    "stop requested, but this app instance does not own a managed llama-server handle",
+                );
             }
-            SERVER_SLOT.with(|slot| {
-                if let Some(mut h) = slot.borrow_mut().take() {
-                    h.stop();
-                }
-            });
             self.server_state = "LLM server: stopped".to_string();
         }
         if save {
             if let Some(p) = &self.project {
                 p.save_settings(&self.settings);
+                applog::info(
+                    "settings",
+                    &format!(
+                        "settings saved: endpoint={} model={} port={} ctx={} model_path={} connected_dir={}",
+                        self.settings.base_url,
+                        self.settings.model_label,
+                        self.settings.port,
+                        self.settings.ctx_size,
+                        self.settings.model_path,
+                        self.settings.import_dir
+                    ),
+                );
             }
         }
     }
 }
 
-thread_local! {
-    static SERVER_SLOT: std::cell::RefCell<Option<llm::ServerHandle>> =
-        const { std::cell::RefCell::new(None) };
+
+fn open_path(path: &Path) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
 /// Very small markdown renderer: headings, bullets, paragraphs.

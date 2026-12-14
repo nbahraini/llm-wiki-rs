@@ -6,8 +6,13 @@
 //!   --self-test                     project/graph/search/lint checks, no LLM
 //!   --ingest-test <dir> <src-rel>   run the two-step ingest against the endpoint in settings
 //!   --ask-test <dir> <question>     retrieval + one chat answer
+//!   --folder-import-test <dir> <folder>  recursive directory import
+//!   --search-test <dir> <query>     wiki + raw-source search
+//!   --diagnostics <dir>             project/LLM/graph diagnostics
 
 mod app;
+mod applog;
+mod folder_import;
 mod ftp;
 mod graph;
 mod ingest;
@@ -27,11 +32,20 @@ fn main() {
             "--self-test" => std::process::exit(self_test()),
             "--ingest-test" => {
                 let dir = PathBuf::from(&args[2]);
+                applog::init(dir.join(".llmwiki").join("app.log"));
                 let project = Project::open(&dir);
                 let cfg = project.load_settings();
+                let _server_guard = match llm::ensure_local_server(&cfg) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        println!("INGEST FAILED: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 let mut progress = |s: &str| println!("[ingest] {s}");
                 match ingest::ingest_source(&project, &cfg, &args[3], &mut progress) {
                     Ok(out) => {
+                        drop(_server_guard);
                         println!("INGEST OK: {} (skipped={})", out.message, out.skipped);
                         for p in &out.pages {
                             println!("  page: {p}");
@@ -39,6 +53,7 @@ fn main() {
                         std::process::exit(0);
                     }
                     Err(e) => {
+                        drop(_server_guard);
                         println!("INGEST FAILED: {e}");
                         std::process::exit(1);
                     }
@@ -46,8 +61,16 @@ fn main() {
             }
             "--ask-test" => {
                 let dir = PathBuf::from(&args[2]);
+                applog::init(dir.join(".llmwiki").join("app.log"));
                 let project = Project::open(&dir);
                 let cfg = project.load_settings();
+                let _server_guard = match llm::ensure_local_server(&cfg) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        println!("ASK FAILED: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 let pages = project.list_pages();
                 let g = graph::build_graph(&pages);
                 let hits = search::search(&pages, Some(&g), &args[3], 5);
@@ -67,14 +90,99 @@ fn main() {
                     1200,
                 ) {
                     Ok(a) => {
+                        drop(_server_guard);
                         println!("ANSWER:\n{a}");
                         std::process::exit(0);
                     }
                     Err(e) => {
+                        drop(_server_guard);
                         println!("ASK FAILED: {e}");
                         std::process::exit(1);
                     }
                 }
+            }
+            "--folder-import-test" => {
+                let dir = PathBuf::from(&args[2]);
+                applog::init(dir.join(".llmwiki").join("app.log"));
+                let project = if Project::is_project(&dir) {
+                    Project::open(&dir)
+                } else {
+                    match Project::create(&dir) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            println!("FOLDER IMPORT FAILED: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
+                match folder_import::import_directory(&project, &PathBuf::from(&args[3])) {
+                    Ok(report) => {
+                        println!("{}", report.summary());
+                        for rel in report.changed_sources() {
+                            println!("  changed: {rel}");
+                        }
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        println!("FOLDER IMPORT FAILED: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--search-test" => {
+                let dir = PathBuf::from(&args[2]);
+                applog::init(dir.join(".llmwiki").join("app.log"));
+                let project = Project::open(&dir);
+                let pages = project.list_pages();
+                let g = graph::build_graph(&pages);
+                let hits = search::search(&pages, Some(&g), &args[3], 30);
+                let (source_hits, stats) = search::search_sources(&project, &args[3], 30);
+                println!(
+                    "wiki hits: {}; source hits: {}; scanned pages={} sources={}",
+                    hits.len(),
+                    source_hits.len(),
+                    pages.len(),
+                    stats.scanned
+                );
+                for (i, score) in hits {
+                    println!("  wiki [{score:.1}] {}", pages[i].title);
+                }
+                for hit in source_hits {
+                    println!("  source [{:.1}] {}", hit.score, hit.rel_path);
+                }
+                for e in stats.errors {
+                    println!("  scan error: {e}");
+                }
+                std::process::exit(0);
+            }
+            "--diagnostics" => {
+                let dir = PathBuf::from(&args[2]);
+                applog::init(dir.join(".llmwiki").join("app.log"));
+                let project = Project::open(&dir);
+                let cfg = project.load_settings();
+                let pages = project.list_pages();
+                let sources = project.list_sources();
+                let g = graph::build_graph(&pages);
+                println!("project: {}", dir.display());
+                println!("log: {}", applog::path_string());
+                println!("pages: {}", pages.len());
+                println!("sources: {}", sources.len());
+                println!("graph: {} nodes, {} edges", g.nodes.len(), g.edges.len());
+                println!("endpoint: {}", cfg.base_url);
+                println!("endpoint reachable: {}", llm::health(&cfg));
+                println!("model: {} ({})", cfg.model_label, cfg.model_path);
+                println!(
+                    "model exists: {}",
+                    !cfg.model_path.is_empty() && std::path::Path::new(&cfg.model_path).exists()
+                );
+                println!(
+                    "llama-server: {}",
+                    llm::find_server_bin(&cfg)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "(not found)".to_string())
+                );
+                println!("connected directory: {}", cfg.import_dir);
+                std::process::exit(0);
             }
             _ => {}
         }
