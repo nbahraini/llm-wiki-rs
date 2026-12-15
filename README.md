@@ -38,6 +38,16 @@ that runs comfortably on CPU inside **8 GB RAM** (~2.6 GB download,
   you; thinking mode is disabled automatically so small models answer
   directly instead of burning tokens on hidden reasoning.
 
+## New in 1.3.1 — download survives proxies, TLS interception, rate limits
+
+The llama-server (and model) download now tries, in order: direct HTTPS
+trusting both the OS certificate store and the bundled webpki roots; the
+operating system's own download tools (PowerShell on Windows, curl
+elsewhere — system proxy and certificate store); and, if the GitHub API is
+unreachable or rate-limited, the llama.cpp releases Atom feed with
+constructed asset URLs, trying several recent builds. Set
+`LLM_WIKI_FORCE_SYSTEM_DOWNLOAD=1` to skip straight to the OS tools.
+
 ## New in 1.3 — works at real-library scale (thousands of documents)
 
 A connected directory can hold thousands of PDFs. Three things used to break

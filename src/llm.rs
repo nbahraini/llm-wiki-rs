@@ -394,6 +394,249 @@ fn server_asset_suffix() -> Result<&'static str, String> {
 /// it under ~/llm-wiki-models/llama.cpp/. Returns the llama-server path.
 /// This is the missing piece when the model is downloaded but no
 /// llama-server binary exists yet: Chat/Ingest cannot run without it.
+
+/// True when the user forces the OS download tools (proxy/cert debugging).
+fn force_system_download() -> bool {
+    std::env::var("LLM_WIKI_FORCE_SYSTEM_DOWNLOAD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn ps_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Fetch a URL as text through the operating system's own tools.
+/// On Windows, PowerShell uses the system proxy settings and certificate
+/// store, which succeeds on networks where a proxy/antivirus intercepts TLS
+/// with a locally-trusted CA that rustls may not pick up.
+fn system_fetch_text(url: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;              (Invoke-WebRequest -UseBasicParsing -Headers @{{'User-Agent'='llm-wiki-rs'}}              -Uri '{}').Content",
+            ps_quote(url)
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| format!("PowerShell fallback failed to start: {e}"))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("PowerShell fallback failed: {}", err.trim()));
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("curl")
+            .args(["-fsSL", "-A", "llm-wiki-rs", url])
+            .output()
+            .map_err(|e| format!("curl fallback failed to start: {e}"))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(format!("curl fallback failed: {}", err.trim()))
+    }
+}
+
+/// Download a file through the operating system's own tools, polling the
+/// partial file size for progress.
+fn system_download(
+    url: &str,
+    tmp: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let script = format!(
+            "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;              Invoke-WebRequest -UseBasicParsing -Headers @{{'User-Agent'='llm-wiki-rs'}}              -Uri '{}' -OutFile '{}'",
+            ps_quote(url),
+            ps_quote(&tmp.display().to_string())
+        );
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("curl");
+        c.args(["-fL", "-A", "llm-wiki-rs", "-o"])
+            .arg(tmp)
+            .arg(url);
+        c
+    };
+    let mut child = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("system download failed to start: {e}"))?;
+    loop {
+        let done = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+        progress(done, 0);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    let done = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+                    progress(done, done);
+                    return Ok(());
+                }
+                let mut err = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    use std::io::Read as _;
+                    let _ = stderr.read_to_string(&mut err);
+                }
+                return Err(format!(
+                    "system download failed ({}): {}",
+                    status,
+                    err.trim()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(400)),
+            Err(e) => return Err(format!("system download error: {e}")),
+        }
+    }
+}
+
+
+/// Fetch text directly, falling back to the OS tools on any failure
+/// (TLS-intercepting proxy/antivirus, unseen system proxy, cert store).
+fn fetch_text_any(url: &str) -> Result<String, String> {
+    if force_system_download() {
+        return system_fetch_text(url);
+    }
+    match client(60)
+        .get(url)
+        .header("User-Agent", "llm-wiki-rs")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .map_err(|e| format!("bad response from {url}: {e}")),
+        Ok(resp) => {
+            let status = resp.status();
+            applog::warn(
+                "llm",
+                &format!("direct fetch of {url} returned {status}; retrying via system download tools"),
+            );
+            system_fetch_text(url)
+                .map_err(|se| format!("{url} returned {status} (system fallback: {se})"))
+        }
+        Err(e) => {
+            applog::warn(
+                "llm",
+                &format!(
+                    "direct fetch of {url} failed ({}); retrying via system download tools",
+                    error_chain(&e)
+                ),
+            );
+            system_fetch_text(url).map_err(|se| {
+                format!("cannot reach {url}: {} (system fallback: {se})", error_chain(&e))
+            })
+        }
+    }
+}
+
+/// Candidate llama.cpp builds to try, newest first: (tag, url, asset name).
+/// Primary source is the GitHub API; if that is unreachable or rate-limited,
+/// fall back to the releases Atom feed (no API quota) and construct the
+/// well-known asset URL from each recent build tag.
+fn server_candidates(suffix: &str) -> Result<Vec<(String, String, String)>, String> {
+    let api = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20";
+    let mut errors: Vec<String> = Vec::new();
+    match fetch_text_any(api) {
+        Ok(text) => {
+            if let Ok(releases) = serde_json::from_str::<serde_json::Value>(&text) {
+                let mut out = Vec::new();
+                if let Some(list) = releases.as_array() {
+                    for release in list {
+                        if release["draft"].as_bool() == Some(true) {
+                            continue;
+                        }
+                        if let Some(asset) =
+                            release["assets"].as_array().and_then(|assets| {
+                                assets.iter().find(|a| {
+                                    a["name"]
+                                        .as_str()
+                                        .map(|n| n.starts_with("llama-") && n.ends_with(suffix))
+                                        .unwrap_or(false)
+                                })
+                            })
+                        {
+                            if let (Some(url), Some(name)) = (
+                                asset["browser_download_url"].as_str(),
+                                asset["name"].as_str(),
+                            ) {
+                                out.push((
+                                    release["tag_name"]
+                                        .as_str()
+                                        .unwrap_or("?")
+                                        .to_string(),
+                                    url.to_string(),
+                                    name.to_string(),
+                                ));
+                            }
+                        }
+                        if out.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+                errors.push(format!("no recent release carries a *{suffix} asset"));
+            } else {
+                errors.push("bad GitHub releases response".to_string());
+            }
+        }
+        Err(e) => errors.push(e),
+    }
+    // Atom feed fallback.
+    let atom = "https://github.com/ggml-org/llama.cpp/releases.atom";
+    match fetch_text_any(atom) {
+        Ok(text) => {
+            let mut out: Vec<(String, String, String)> = Vec::new();
+            for part in text.split("releases/tag/").skip(1) {
+                let tag: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                    .collect();
+                // Build tags look like b13267; skip versioned releases.
+                if tag.len() > 1
+                    && tag.starts_with('b')
+                    && tag[1..].chars().all(|c| c.is_ascii_digit())
+                    && !out.iter().any(|(t, _, _)| t == &tag)
+                {
+                    let name = format!("llama-{tag}-{suffix}");
+                    let url = format!(
+                        "https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}"
+                    );
+                    out.push((tag, url, name));
+                }
+                if out.len() >= 5 {
+                    break;
+                }
+            }
+            if !out.is_empty() {
+                applog::info(
+                    "llm",
+                    &format!("using llama.cpp release feed fallback: {} candidate(s)", out.len()),
+                );
+                return Ok(out);
+            }
+            errors.push("no build tags in llama.cpp release feed".to_string());
+        }
+        Err(e) => errors.push(e),
+    }
+    Err(format!(
+        "cannot find a llama.cpp download: {}",
+        errors.join("; ")
+    ))
+}
+
 pub fn download_server(progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
     if let Some(bin) = downloaded_server_bin() {
         applog::info("llm", &format!("llama-server already downloaded: {}", bin.display()));
@@ -405,62 +648,34 @@ pub fn download_server(progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, St
         &format!("looking up latest llama.cpp release asset *{suffix}"),
     );
     // NOTE: /releases/latest is not the newest build (it can point at a
-    // versioned release with no binaries), so scan recent releases and take
-    // the first one that actually carries the CPU asset for this platform.
-    let api = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20";
-    let resp = client(60)
-        .get(api)
-        .header("User-Agent", "llm-wiki-rs")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .map_err(|e| format!("cannot reach GitHub releases: {}", error_chain(&e)))?;
-    if !resp.status().is_success() {
-        return Err(format!("GitHub releases lookup returned {}", resp.status()));
-    }
-    let releases: serde_json::Value = resp
-        .json()
-        .map_err(|e| format!("bad GitHub releases response: {e}"))?;
-    let mut found: Option<(String, serde_json::Value)> = None;
-    if let Some(list) = releases.as_array() {
-        for release in list {
-            if release["draft"].as_bool() == Some(true) {
-                continue;
+    // versioned release with no binaries), so scan recent releases.
+    let candidates = server_candidates(suffix)?;
+    let dir = server_install_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut last_err = String::new();
+    let mut downloaded: Option<(String, std::path::PathBuf, u64)> = None;
+    for (tag, url, asset_name) in candidates {
+        applog::info("llm", &format!("downloading {asset_name} from llama.cpp {tag}"));
+        let archive_path = dir.join(&asset_name);
+        match download(&url, &archive_path, progress) {
+            Ok(()) => {
+                let size = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+                if size >= 1_000_000 {
+                    downloaded = Some((asset_name, archive_path, size));
+                    break;
+                }
+                last_err = format!(
+                    "downloaded {asset_name} is only {size} bytes — the download looks truncated"
+                );
             }
-            if let Some(asset) = release["assets"].as_array().and_then(|assets| {
-                assets.iter().find(|a| {
-                    a["name"]
-                        .as_str()
-                        .map(|n| n.starts_with("llama-") && n.ends_with(suffix))
-                        .unwrap_or(false)
-                })
-            }) {
-                found = Some((
-                    release["tag_name"].as_str().unwrap_or("?").to_string(),
-                    asset.clone(),
-                ));
-                break;
+            Err(e) => {
+                applog::warn("llm", &format!("download of {asset_name} failed: {e}"));
+                last_err = e;
             }
         }
     }
-    let (tag, asset) = found.ok_or_else(|| {
-        format!("no recent llama.cpp release carries a *{suffix} asset")
-    })?;
-    let url = asset["browser_download_url"]
-        .as_str()
-        .ok_or("llama.cpp asset has no download URL")?
-        .to_string();
-    let asset_name = asset["name"].as_str().unwrap_or("llama.cpp").to_string();
-    applog::info("llm", &format!("downloading {asset_name} from llama.cpp {tag}"));
-    let dir = server_install_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let archive_path = dir.join(&asset_name);
-    download(&url, &archive_path, progress)?;
-    let size = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
-    if size < 1_000_000 {
-        return Err(format!(
-            "downloaded {asset_name} is only {size} bytes — the download looks truncated; try again"
-        ));
-    }
+    let (asset_name, archive_path, size) =
+        downloaded.ok_or_else(|| format!("llama-server download failed: {last_err}"))?;
     applog::info("llm", &format!("extracting {asset_name} ({size} bytes)"));
     if asset_name.ends_with(".zip") {
         let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
@@ -517,10 +732,28 @@ pub fn download(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = dest.with_extension("part");
-    let mut resp = client(3600)
-        .get(url)
-        .send()
-        .map_err(|e| format!("download failed: {e}"))?;
+    if force_system_download() {
+        system_download(url, &tmp, progress)?;
+        std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let mut resp = match client(3600).get(url).send() {
+        Ok(resp) => resp,
+        Err(e) => {
+            applog::warn(
+                "llm",
+                &format!(
+                    "direct download failed ({}); retrying via system download tools",
+                    error_chain(&e)
+                ),
+            );
+            system_download(url, &tmp, progress).map_err(|se| {
+                format!("download failed: {} (system fallback: {se})", error_chain(&e))
+            })?;
+            std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    };
     if !resp.status().is_success() {
         return Err(format!("download returned {}", resp.status()));
     }
@@ -545,6 +778,12 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ps_quoting() {
+        assert_eq!(ps_quote("a'b"), "a''b");
+        assert_eq!(ps_quote("plain"), "plain");
+    }
 
     #[test]
     fn strips_thinking() {
